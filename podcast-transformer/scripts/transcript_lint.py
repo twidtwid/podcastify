@@ -32,7 +32,7 @@ _SPEAKER_TOKEN = r"(?:[A-Z][A-Z0-9_.'-]*|[A-Z][a-z][A-Za-z0-9.'-]*)"
 # (e.g. "...like Jerry.\n\nJARED WILSON: ...") doesn't get captured as a single
 # multi-word speaker.
 SPEAKER_RE = re.compile(
-    r"^[ \t]*(?:\[[^\]]+\][ \t]*)?(" + _SPEAKER_TOKEN + r"(?:[ \t]+" + _SPEAKER_TOKEN + r"){0,4}):[ \t]+\S",
+    r"^[ \t]*(?:\[[^\]]+\][ \t]*)?(" + _SPEAKER_TOKEN + r"(?:[ \t]+(?:" + _SPEAKER_TOKEN + r"|\d{1,3})){0,4}):[ \t]+\S",
     re.MULTILINE,
 )
 UNCLEAR_RE = re.compile(

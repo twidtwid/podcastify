@@ -16,15 +16,11 @@ Inputs:
 Outputs:
 - `<episode_dir>/source/episode.notes.draft.json`
 
-Default requirements:
-- Ollama running locally with the configured draft model.
+Requirements:
+- Ollama running locally with the configured draft model, or a model name
+  that `llm_client.py` routes elsewhere (Ollama Cloud, `openrouter:<id>`).
 
-Optional paid API fallback:
-- `ANTHROPIC_API_KEY` in env.
-- Network access; this calls api.anthropic.com.
-
-The API fallback defaults to `claude-haiku-4-5`. Override with
-`--model`.
+There is no Anthropic backend. When the local model fails, change the model.
 
 The system prompt encodes our anti-slop rules from `references/design-principles.md`
 and the schema from `references/notes-schema.md` so the draft already obeys the
@@ -40,22 +36,20 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
-import shutil
-import subprocess
 import sys
-import urllib.request
 from pathlib import Path
 
+import llm_client
 from pipeline_config import (
-    DRAFT_API_MODEL as DEFAULT_MODEL,
     DRAFT_MODEL as DEFAULT_OLLAMA_MODEL,
     DRAFT_NUM_CTX as DEFAULT_OLLAMA_NUM_CTX,
-    OLLAMA_URL,
 )
 
-API_URL = "https://api.anthropic.com/v1/messages"
+# Rough chars-per-token for English transcript text. Used only to refuse a
+# prompt that cannot fit the context window, so a little slack is fine.
+CHARS_PER_TOKEN = 3.6
+OUTPUT_TOKENS = 8000
 
 SYSTEM_PROMPT = """You are drafting `episode.notes.json` for a podcast-transformer pipeline that turns a podcast episode into a researcher's reference page (briefing + annotated transcript HTML).
 
@@ -234,59 +228,29 @@ def fmt_chapters(sidecar: dict) -> str:
     return "\n".join(lines) if lines else "(no chapters provided)"
 
 
-def call_claude_api(api_key: str, model: str, system: str, user: str, max_tokens: int) -> str:
-    """Legacy paid-API path (still works; only used when --use-api is passed)."""
-    body = json.dumps({
-        "model": model,
-        "max_tokens": max_tokens,
-        "system": system,
-        "messages": [{"role": "user", "content": user}],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        API_URL,
-        data=body,
-        headers={
-            "x-api-key": api_key,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=180) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    parts = payload.get("content", [])
-    return "".join(p.get("text", "") for p in parts if p.get("type") == "text")
-
-
 def call_ollama(model: str, system: str, user: str, num_ctx: int) -> str:
-    """Call a local Ollama model. Uses `format: "json"` to guarantee valid
-    JSON output (Ollama's grammar-constrained decoding) so we never see the
-    "missing close-brace" failure mode that hit the Claude CLI path."""
-    body = json.dumps({
-        "model": model,
-        "stream": False,
-        "format": "json",
-        "options": {
-            # 0.3 keeps language varied without inventing words; 0.2 caused
-            # the model to collapse takeaways into a smaller, denser set.
-            "temperature": 0.3,
-            "num_ctx": num_ctx,
-            # Allow longer output so claim bodies hit the 80-120 word target.
-            "num_predict": 8000,
-        },
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        OLLAMA_URL,
-        data=body,
-        headers={"content-type": "application/json"},
+    """One whole-transcript draft call. JSON mode keeps the reply parseable.
+
+    0.3 keeps language varied without inventing words; 0.2 caused the model
+    to collapse takeaways into a smaller, denser set. The output budget is
+    long so claim bodies hit the 80-120 word target. The timeout is generous:
+    a long-transcript draft on local hardware can take 1-3 minutes."""
+    return llm_client.chat_json(
+        model, system, user,
+        num_ctx=num_ctx, num_predict=OUTPUT_TOKENS, temperature=0.3, timeout=900,
     )
-    # Generous timeout — a long-transcript draft on local hardware can take 1-3 min.
-    with urllib.request.urlopen(req, timeout=900) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    return payload.get("message", {}).get("content", "")
+
+
+def prompt_fits(model: str, system: str, user: str, num_ctx: int) -> bool:
+    """False when a local-context model would silently truncate the prompt.
+
+    Ollama drops the oldest tokens (the system prompt first) when the prompt
+    overflows num_ctx, and the draft then ignores every rule. Ollama Cloud
+    and OpenRouter models carry their own large window and are not checked."""
+    if not llm_client.is_local(model):
+        return True
+    estimated = (len(system) + len(user)) / CHARS_PER_TOKEN + OUTPUT_TOKENS
+    return estimated <= num_ctx
 
 
 _BARE_STRING_OBJECT_RE = re.compile(
@@ -365,17 +329,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("episode_dir", type=Path, help="podcast-output/<slug>")
     ap.add_argument("--model", default=None,
-                    help="model alias: ollama default 'gemma4:e4b-nvfp4'; API default 'claude-haiku-4-5'")
-    ap.add_argument("--max-tokens", type=int, default=8000,
-                    help="max tokens (API-mode only; ignored in Ollama mode)")
+                    help="model name (default: $PODCAST_DRAFT_MODEL); "
+                         "'openrouter:<vendor>/<model>' routes to OpenRouter")
     ap.add_argument("--num-ctx", type=int, default=DEFAULT_OLLAMA_NUM_CTX,
                     help="Ollama context window in tokens (default 65536)")
     ap.add_argument("--force", action="store_true", help="overwrite an existing draft file")
-    backend = ap.add_mutually_exclusive_group()
-    backend.add_argument("--use-ollama", action="store_true",
-                         help="use local Ollama (default backend; explicit flag for clarity)")
-    backend.add_argument("--use-api", action="store_true",
-                         help="use the paid Anthropic API instead of local Ollama")
+    ap.add_argument("--use-ollama", action="store_true",
+                    help="(no-op, kept so old command lines still run)")
     args = ap.parse_args(argv)
 
     ep = args.episode_dir.expanduser().resolve()
@@ -405,56 +365,62 @@ def main(argv: list[str] | None = None) -> int:
         transcript=transcript_path.read_text(encoding="utf-8"),
     )
 
-    if args.use_api:
-        api_key = os.environ.get("ANTHROPIC_API_KEY")
-        if not api_key:
-            print("ERROR: --use-api requires ANTHROPIC_API_KEY in env.", file=sys.stderr)
-            return 2
-        model = args.model or DEFAULT_MODEL
-        print(f"Calling Anthropic API: {model} (paid, {len(user_prompt):,} chars)", file=sys.stderr)
-        raw = call_claude_api(api_key, model, SYSTEM_PROMPT, user_prompt, args.max_tokens)
-    else:
-        # Default: local Ollama. No cloud, no API costs. Auto-retries once
-        # when the draft comes back with fewer than 6 takeaways or claims
-        # (a stochastic regression we've seen with Gemma 4 e4b).
-        model = args.model or DEFAULT_OLLAMA_MODEL
-        print(f"Calling Ollama: {model} (local, ctx={args.num_ctx}, {len(user_prompt):,} chars)",
-              file=sys.stderr)
-        attempts = 0
-        raw = ""
-        while attempts < 2:
-            attempts += 1
-            try:
-                raw = call_ollama(model, SYSTEM_PROMPT, user_prompt, args.num_ctx)
-            except Exception as e:
-                print(f"ERROR calling Ollama: {e}", file=sys.stderr)
+    # Auto-retries once when the draft comes back with fewer than 6
+    # takeaways or claims (a stochastic regression seen with small models).
+    model = args.model or DEFAULT_OLLAMA_MODEL
+    print(f"Calling {llm_client.describe(model)} (ctx={args.num_ctx}, {len(user_prompt):,} chars)",
+          file=sys.stderr)
+    if not prompt_fits(model, SYSTEM_PROMPT, user_prompt, args.num_ctx):
+        print(
+            f"ERROR: the transcript prompt (~{int(len(user_prompt) / CHARS_PER_TOKEN):,} tokens) "
+            f"does not fit num_ctx={args.num_ctx}; the model would silently drop the "
+            "start of it. Re-run with a larger-context model, for example "
+            "PODCAST_DRAFT_MODEL=gemma4:31b-cloud.",
+            file=sys.stderr,
+        )
+        return 2
+    attempts = 0
+    raw = ""
+    while attempts < 2:
+        attempts += 1
+        try:
+            raw = call_ollama(model, SYSTEM_PROMPT, user_prompt, args.num_ctx)
+        except Exception as e:
+            print(f"ERROR calling the draft model: {e}", file=sys.stderr)
+            if llm_client.backend_for(model) == "ollama":
                 print("  is the daemon running? `ollama serve`", file=sys.stderr)
                 print(f"  is the model pulled? `ollama pull {model}`", file=sys.stderr)
-                return 2
-            # Count both claims and takeaways before declaring the draft
-            # "thick enough." The earlier check only counted `"topic"` keys
-            # (claims) and considered presence of `"takeaways"` sufficient,
-            # so a draft with 8 claims + 4 takeaways slipped through without
-            # the retry — and downstream notes_lint then warned "only 4
-            # takeaways (recommend 5+)" with no automatic recovery. Parse the
-            # JSON to count both lists; fall back to the cheap heuristic if
-            # the model output isn't parseable yet (retry will rerun anyway).
-            t_count = raw.count('"topic"')
-            try:
-                parsed_check = extract_json(raw)
-                n_takeaways = len(parsed_check.get("takeaways", []) or [])
-                n_claims = len(parsed_check.get("claims", []) or [])
-            except Exception:
-                n_takeaways = 0
-                n_claims = t_count
-            if n_takeaways >= 6 and n_claims >= 6:
-                break
-            if attempts < 2:
-                print(
-                    f"  draft looked thin (takeaways={n_takeaways}, claims={n_claims}); "
-                    "retrying once...",
-                    file=sys.stderr,
-                )
+            return 2
+        # Count both claims and takeaways before declaring the draft
+        # "thick enough." The earlier check only counted `"topic"` keys
+        # (claims) and considered presence of `"takeaways"` sufficient,
+        # so a draft with 8 claims + 4 takeaways slipped through without
+        # the retry — and downstream notes_lint then warned "only 4
+        # takeaways (recommend 5+)" with no automatic recovery. Parse the
+        # JSON to count both lists; fall back to the cheap heuristic if
+        # the model output isn't parseable yet (retry will rerun anyway).
+        t_count = raw.count('"topic"')
+        try:
+            parsed_check = extract_json(raw)
+            n_takeaways = len(parsed_check.get("takeaways", []) or [])
+            n_claims = len(parsed_check.get("claims", []) or [])
+        except Exception:
+            n_takeaways = 0
+            n_claims = t_count
+        if n_takeaways >= 6 and n_claims >= 6:
+            break
+        if attempts < 2:
+            print(
+                f"  draft looked thin (takeaways={n_takeaways}, claims={n_claims}); "
+                "retrying once...",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"WARNING: draft is still thin after a retry (takeaways={n_takeaways}, "
+                f"claims={n_claims}); the bar is 8±1. Try another draft model.",
+                file=sys.stderr,
+            )
     try:
         draft = extract_json(raw)
     except Exception as e:

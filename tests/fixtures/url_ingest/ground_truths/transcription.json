@@ -1,0 +1,43 @@
+[
+  {
+    "speaker": "SPEAKER_01",
+    "start": 0,
+    "end": 5,
+    "text": "Welcome to Ground Truths, I'm here with a guest who wrote a remarkable book about the wellness industry and modern medicine today."
+  },
+  {
+    "speaker": "SPEAKER_00",
+    "start": 5,
+    "end": 10,
+    "text": "Thank you for having me, I'm excited to talk about the wellness industrial complex and how it really works underneath."
+  },
+  {
+    "speaker": "SPEAKER_02",
+    "start": 10,
+    "end": 11,
+    "text": "Mm-hmm."
+  },
+  {
+    "start": 11,
+    "end": 13,
+    "text": "We've got through a lot."
+  },
+  {
+    "speaker": "SPEAKER_00",
+    "start": 13,
+    "end": 18,
+    "text": "So the core problem is that we are told we are sick until proven healthy, which flips the entire framing of care."
+  },
+  {
+    "speaker": "SPEAKER_01",
+    "start": 18,
+    "end": 22,
+    "text": "That's a powerful point and I think our readers need to hear more about it directly from you."
+  },
+  {
+    "speaker": "SPEAKER_02",
+    "start": 3490,
+    "end": 3491,
+    "text": "Thanks."
+  }
+]

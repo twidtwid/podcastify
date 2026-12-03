@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import html
 import json
 import os
@@ -20,10 +21,11 @@ ASSET_DIR = SKILL_ROOT / "assets" / "podcast-html"
 
 # Public base URL where the rendered library is served. Used to build
 # absolute og:url / og:image so Slack/Discord/X can unfurl a rich card.
-# Override with PODCAST_PUBLIC_BASE_URL; the localhost default works with
-# `python -m http.server` but a real social unfurl needs a publicly
-# reachable URL (e.g. a tunnel or static host).
-DEFAULT_PUBLIC_BASE = "http://localhost:8000"
+# Set PODCAST_PUBLIC_BASE_URL to the public URL of the library. When it is
+# unset the page carries no og:url and points og:image at the sibling
+# `og-card.png`, so nothing local (a localhost URL) is baked into a page
+# that may be published later.
+DEFAULT_PUBLIC_BASE = ""
 
 
 def public_base() -> str:
@@ -47,14 +49,13 @@ def build_head_meta(package: dict[str, Any], slug: str, filename: str) -> str:
         desc = f"{guests} — {desc}" if desc else f"Conversation with {guests}."
     site = (ep.get("podcast_title") or "Podcast library").strip()
     base = public_base()
-    page_url = f"{base}/{slug}/final/{filename}"
-    image_url = f"{base}/{slug}/final/og-card.png"
+    image_url = f"{base}/{slug}/final/og-card.png" if base else "og-card.png"
     tags = [
         _meta("og:type", "article"),
         _meta("og:site_name", site),
         _meta("og:title", title),
         _meta("og:description", desc),
-        _meta("og:url", page_url),
+        *([_meta("og:url", f"{base}/{slug}/final/{filename}")] if base else []),
         _meta("og:image", image_url),
         _meta("og:image:width", "1200"),
         _meta("og:image:height", "630"),
@@ -145,17 +146,41 @@ def resolve_transcript_path(episode_dir: Path, sidecar: dict[str, Any]) -> Path:
     raise FileNotFoundError("Could not find transcript input from sidecar or standard episode paths")
 
 
+# 1-5 tokens, each ALL-CAPS, TitleCase or a number: "HOST", "Tim Ferriss",
+# "SPEAKER_01", "Speaker 2", "Dr. Rhonda Patrick".
+SPEAKER_LABEL_RE = re.compile(
+    r"^(?:[A-Z][A-Za-z0-9_.'’-]*)(?:[ \t]+(?:[A-Z][A-Za-z0-9_.'’-]*|\d{1,3})){0,4}$"
+)
+
+
 def parse_speaker_turns(text: str) -> list[dict[str, Any]]:
     turns: list[dict[str, Any]] = []
     speaker = ""
     chunks: list[str] = []
-    speaker_re = re.compile(r"^(?:\*\*)?(Tim Ferriss|Elad Gil|[^:\n]{2,60})(?:\*\*)?:\s*(.*)$")
+    speaker_re = re.compile(r"^(?:\*\*)?([^:\n]{2,60})(?:\*\*)?:\s*(.*)$")
+    # A label must look like a name and either recur or be more than one bare
+    # TitleCase word. Otherwise "Note: we fixed it" inside a turn would start
+    # a speaker called "Note".
+    label_counts: dict[str, int] = {}
+    for raw_line in text.splitlines():
+        candidate = speaker_re.match(raw_line.strip())
+        if candidate:
+            label = candidate.group(1).strip("* ")
+            label_counts[label] = label_counts.get(label, 0) + 1
+
+    def is_speaker_label(label: str) -> bool:
+        if not SPEAKER_LABEL_RE.match(label):
+            return False
+        return label_counts.get(label, 0) >= 2 or " " in label or label.isupper()
+
     timestamp_re = re.compile(r"^\[?\d{2}:\d{2}:\d{2}\]?\s*$")
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or timestamp_re.match(line) or line.startswith("#"):
             continue
         match = speaker_re.match(line)
+        if match and not is_speaker_label(match.group(1).strip("* ")):
+            match = None
         if match:
             if speaker and chunks:
                 turns.append({"speaker": speaker, "text": normalize_space(" ".join(chunks))})
@@ -376,6 +401,7 @@ def build_package(episode_dir: Path) -> dict[str, Any]:
         "claims": notes.get("claims") or [],
         "links": source_links(sidecar, notes),
         "terms": terms,
+        "link_resolution": sidecar.get("verification", {}).get("link_resolution"),
         "chapters": chapters,
         "keywords": keywords,
         "turns": turns,
@@ -510,6 +536,38 @@ def slim_for_glance(package: dict[str, Any]) -> dict[str, Any]:
     return slim
 
 
+ILLO_MAX_BYTES = 1_500_000
+ILLO_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
+
+
+def load_illo(episode_dir: Path) -> dict[str, str] | None:
+    """The hero illustration registered by add_illo.py, as a data URI.
+
+    It lives in `source/` (illo.json + the image) so every re-render keeps
+    it. It goes into the briefing's payload only, never into
+    episode.package.json or the transcript page."""
+    meta_path = episode_dir / "source" / "illo.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        image_path = episode_dir / "source" / Path(str(meta.get("file") or "")).name
+        mime = ILLO_MIME.get(image_path.suffix.lower())
+        if not mime or not image_path.is_file() or image_path.stat().st_size > ILLO_MAX_BYTES:
+            print(f"WARN: illo skipped (missing, too large or not an image): {image_path.name}",
+                  file=sys.stderr)
+            return None
+        encoded = base64.b64encode(image_path.read_bytes()).decode("ascii")
+    except (OSError, ValueError) as exc:
+        print(f"WARN: illo skipped ({exc})", file=sys.stderr)
+        return None
+    return {
+        "src": f"data:{mime};base64,{encoded}",
+        "caption": str(meta.get("caption") or ""),
+        "credit": str(meta.get("credit") or ""),
+    }
+
+
 def render_artifacts(episode_dir: Path, package: dict[str, Any], only: str = "all") -> None:
     final_dir = episode_dir / "final"
     final_dir.mkdir(parents=True, exist_ok=True)
@@ -530,9 +588,13 @@ def render_artifacts(episode_dir: Path, package: dict[str, Any], only: str = "al
         )
         (final_dir / "annotated-transcript.html").write_text(markup, encoding="utf-8")
     if only in {"all", "glance"}:
+        glance_payload = slim_for_glance(package)
+        illo = load_illo(episode_dir)
+        if illo:
+            glance_payload["illo"] = illo
         markup = render_template(
             "glance-dashboard.html.tmpl",
-            slim_for_glance(package),
+            glance_payload,
             f"{package['episode']['short_title']} - Briefing",
             build_head_meta(package, slug, "podcast-at-a-glance.html"),
         )
@@ -590,6 +652,43 @@ REQUIRED_HTML_PRIMITIVES = {
 }
 
 
+LINKED_CATEGORIES = ("person", "company", "organization", "product", "book")
+MIN_LINK_COVERAGE = 0.75
+
+
+def link_coverage_findings(
+    terms: list[dict[str, Any]], link_resolution: dict[str, Any] | None, warnings: list[str]
+) -> list[str]:
+    """People, companies, products and books in the inspector should link
+    somewhere. With Exa enrichment on, a briefing where most of them are
+    plain text means a broken lookup: fail the build instead of shipping
+    it. Without enrichment keys, only warn. Each unlinked name is listed."""
+    linkable = [t for t in terms if (t.get("category") or "") in LINKED_CATEGORIES]
+    if not linkable:
+        return []
+    unlinked = [t.get("term", "?") for t in linkable if not (t.get("url") or "").strip()]
+    if unlinked:
+        warnings.append(f"unlinked entities ({len(unlinked)}): {', '.join(unlinked)}")
+    coverage = 1 - len(unlinked) / len(linkable)
+    if not link_resolution:
+        return []  # a hand-built or fixture package that never ran the resolver
+    if link_resolution.get("backend") != "exa":
+        # Enrichment keys are optional: without them the briefing still
+        # builds, with fewer links.
+        warnings.append(
+            "entity links came from the Wikipedia fallback only; set EXA_API_KEY "
+            "(and FIRECRAWL_API_KEY for X handles) for richer links"
+        )
+        return []
+    if coverage < MIN_LINK_COVERAGE:
+        return [
+            f"entity link coverage {coverage:.0%} is below {MIN_LINK_COVERAGE:.0%} "
+            f"({len(linkable) - len(unlinked)} of {len(linkable)} linked); "
+            "run resolve_terminology_urls.py with EXA_API_KEY set"
+        ]
+    return []
+
+
 def validate_artifacts(episode_dir: Path) -> int:
     final_dir = episode_dir / "final"
     failures: list[str] = []  # hard errors that break the build
@@ -622,6 +721,7 @@ def validate_artifacts(episode_dir: Path) -> int:
                 )
             else:
                 seen[tid] = i
+        failures.extend(link_coverage_findings(package.get("terms", []), package.get("link_resolution"), warnings))
     for name in ["annotated-transcript.html", "podcast-at-a-glance.html", "transcript.verified.md", "metadata.sidecar.json"]:
         if not (final_dir / name).exists():
             failures.append(f"missing final/{name}")
@@ -689,7 +789,12 @@ def run_existing_validators(episode_dir: Path) -> int:
         commands.append([sys.executable, str(notes_lint), str(notes_path)])
     result = 0
     for command in commands:
-        completed = subprocess.run(command, check=False)
+        try:
+            completed = subprocess.run(command, check=False, timeout=300)
+        except subprocess.TimeoutExpired:
+            print(f"ERROR: validator timed out: {Path(command[1]).name}", file=sys.stderr)
+            result = result or 1
+            continue
         result = result or completed.returncode
     return result
 
@@ -700,7 +805,16 @@ def regenerate_library_index(episode_dir: Path) -> None:
     index_script = SKILL_ROOT / "scripts" / "build_index.py"
     if not index_script.exists() or not library_root.is_dir():
         return
-    subprocess.run([sys.executable, str(index_script), str(library_root)], check=False)
+    try:
+        completed = subprocess.run(
+            [sys.executable, str(index_script), str(library_root)], check=False, timeout=300
+        )
+    except subprocess.TimeoutExpired:
+        print("WARN: library index rebuild timed out; index.html is stale", file=sys.stderr)
+        return
+    if completed.returncode != 0:
+        print(f"WARN: library index rebuild failed (exit {completed.returncode}); "
+              "index.html is stale", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:

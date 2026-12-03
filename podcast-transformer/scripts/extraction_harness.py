@@ -92,8 +92,6 @@ def main(argv: list[str] | None = None) -> int:
                    help="reference dir to compare deliverables against")
     p.add_argument("--draft-model", default=None,
                    help="forwarded to extract_one.py: model alias for draft_notes")
-    p.add_argument("--draft-backend", choices=["ollama", "cli", "api"], default=None,
-                   help="forwarded to extract_one.py: ollama (default) / cli / api")
     args = p.parse_args(argv)
 
     if not args.source_file.is_file():
@@ -118,8 +116,6 @@ def main(argv: list[str] | None = None) -> int:
     extract_cmd = [sys.executable, str(SCRIPTS / "extract_one.py"), str(args.source_file)]
     if args.draft_model:
         extract_cmd += ["--draft-model", args.draft_model]
-    if args.draft_backend:
-        extract_cmd += ["--draft-backend", args.draft_backend]
     extract_proc = subprocess.run(extract_cmd, capture_output=False)
     wall = time.time() - t0
     print(f"\nextract_one.py wall-clock: {wall:.1f}s (rc={extract_proc.returncode})", file=sys.stderr)

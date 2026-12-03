@@ -30,13 +30,13 @@ import argparse
 import json
 import sys
 import urllib.error
-import urllib.request
 from pathlib import Path
 
 from pipeline_config import (
     DRAFT_MODEL as DEFAULT_MODEL,
-    OLLAMA_URL,
+    DRAFT_NUM_CTX,
 )
+import llm_client
 
 
 # num_ctx must comfortably accommodate the system prompt + transcript head +
@@ -51,7 +51,9 @@ from pipeline_config import (
 # interview before the headline interview begins (99pi/enshittification
 # introduces Cory Doctorow at char 9553).
 TRANSCRIPT_HEAD_CHARS = 12000
-NUM_CTX = 16384
+# Same window as every other draft-model call. Ollama reloads a model when
+# num_ctx changes between calls, which cost a cold load per step.
+NUM_CTX = DRAFT_NUM_CTX
 NUM_PREDICT = 2000
 
 SYSTEM_PROMPT = """You identify the HOST and HEADLINE GUEST(s) of a single podcast episode from the title and the opening minutes of the transcript.
@@ -75,28 +77,10 @@ Rules:
 
 
 def call_ollama_json(model: str, user_prompt: str) -> str:
-    body = json.dumps({
-        "model": model,
-        "stream": False,
-        "format": "json",
-        "options": {
-            "temperature": 0.1,
-            "num_ctx": NUM_CTX,
-            "num_predict": NUM_PREDICT,
-        },
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        OLLAMA_URL,
-        data=body,
-        headers={"content-type": "application/json"},
+    return llm_client.chat_json(
+        model, SYSTEM_PROMPT, user_prompt,
+        num_ctx=NUM_CTX, num_predict=NUM_PREDICT, temperature=0.1, timeout=120,
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    return payload.get("message", {}).get("content", "")
 
 
 def _parse_json_tolerant(raw: str) -> dict:
@@ -190,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         raw = call_ollama_json(args.model, user_prompt)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (llm_client.LLMError, urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
         print(f"resolve_speakers: Ollama call failed: {exc}", file=sys.stderr)
         out_path.write_text(
             json.dumps({"host": "", "guests": []}, indent=2) + "\n",

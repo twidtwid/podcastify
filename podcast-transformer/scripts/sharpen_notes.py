@@ -30,14 +30,13 @@ import json
 import os
 import re
 import sys
-import urllib.request
 from pathlib import Path
 
 from pipeline_config import (
     SHARPEN_MODEL as DEFAULT_MODEL,
     SHARPEN_NUM_CTX as DEFAULT_NUM_CTX,
-    OLLAMA_URL,
 )
+import llm_client
 
 # Stopwords for the "shared-noun" validation
 STOP = {
@@ -66,32 +65,12 @@ def significant_words(text: str) -> set[str]:
 
 
 def call_ollama(model: str, system: str, user: str, num_ctx: int) -> str:
-    body = json.dumps({
-        "model": model,
-        "stream": False,
-        "format": "json",
-        # Disable thinking-mode output for reasoning-capable models like
-        # qwen3.6 — when `think` is True, the model fills the `thinking`
-        # field and leaves `content` empty under format=json.
-        "think": False,
-        "options": {
-            "temperature": 0.4,
-            "num_ctx": num_ctx,
-            "num_predict": 800,
-        },
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        OLLAMA_URL,
-        data=body,
-        headers={"content-type": "application/json"},
+    # think=False: reasoning-capable models (qwen3.x) otherwise fill the
+    # `thinking` field and leave `content` empty under format=json.
+    return llm_client.chat_json(
+        model, system, user,
+        num_ctx=num_ctx, num_predict=800, temperature=0.4, timeout=240, think=False,
     )
-    with urllib.request.urlopen(req, timeout=240) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    return payload.get("message", {}).get("content", "")
 
 
 # ── topic sharpener ───────────────────────────────────────────────────
@@ -219,30 +198,43 @@ def main(argv: list[str] | None = None) -> int:
     backup = ep / "source" / "episode.notes.before-sharpen.json"
     backup.write_text(json.dumps(notes, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
-    claim_changes = 0
-    if not args.skip_claims:
-        for i, claim in enumerate(notes.get("claims") or []):
-            print(f"  sharpening claim {i+1}/{len(notes['claims'])}...", file=sys.stderr)
-            new_topic = sharpen_topic(args.model, claim, args.num_ctx)
-            if new_topic and new_topic.strip() != (claim.get("topic") or "").strip():
-                print(f"    {claim.get('topic','')!r}\n    -> {new_topic!r}", file=sys.stderr)
-                claim["topic"] = new_topic
-                claim_changes += 1
-            else:
-                print(f"    (kept original; validation declined the rewrite)", file=sys.stderr)
+    # Every item is an independent call that sees one item only, so they run
+    # on a small thread pool. A failed call keeps the original text: one
+    # timeout must not sink the step or lose the other rewrites.
+    claims = [] if args.skip_claims else (notes.get("claims") or [])
+    takeaways = [] if args.skip_takeaways else (notes.get("takeaways") or [])
+    jobs = [("claim", i) for i in range(len(claims))] + [("takeaway", i) for i in range(len(takeaways))]
 
-    takeaway_changes = 0
-    if not args.skip_takeaways:
-        takeaways = notes.get("takeaways") or []
-        for i, t in enumerate(takeaways):
-            print(f"  sharpening takeaway {i+1}/{len(takeaways)}...", file=sys.stderr)
-            new_t = sharpen_takeaway(args.model, t, args.num_ctx)
-            if new_t and new_t.strip() != t.strip():
-                print(f"    BEFORE: {t[:90]}…\n    AFTER:  {new_t[:90]}…", file=sys.stderr)
-                takeaways[i] = new_t
+    def _one(job: tuple[str, int]) -> str | None:
+        kind, index = job
+        if kind == "claim":
+            return sharpen_topic(args.model, claims[index], args.num_ctx)
+        return sharpen_takeaway(args.model, takeaways[index], args.num_ctx)
+
+    print(f"  sharpening {len(claims)} claims + {len(takeaways)} takeaways via "
+          f"{llm_client.describe(args.model)}...", file=sys.stderr)
+    results = llm_client.map_concurrent(_one, jobs)
+
+    claim_changes = takeaway_changes = failures = 0
+    for (kind, index), result in zip(jobs, results):
+        if isinstance(result, Exception):
+            failures += 1
+            print(f"    {kind} {index + 1}: call failed, kept original ({result})", file=sys.stderr)
+            continue
+        if kind == "claim":
+            claim = claims[index]
+            if result and result.strip() != (claim.get("topic") or "").strip():
+                print(f"    {claim.get('topic','')!r}\n    -> {result!r}", file=sys.stderr)
+                claim["topic"] = result
+                claim_changes += 1
+        else:
+            before = takeaways[index]
+            if result and result.strip() != before.strip():
+                print(f"    BEFORE: {before[:90]}…\n    AFTER:  {result[:90]}…", file=sys.stderr)
+                takeaways[index] = result
                 takeaway_changes += 1
-            else:
-                print(f"    (kept original)", file=sys.stderr)
+    if jobs and failures == len(jobs):
+        print("WARNING: every sharpen call failed; notes are unsharpened.", file=sys.stderr)
 
     notes_path.write_text(json.dumps(notes, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"sharpened {claim_changes} claims + {takeaway_changes} takeaways -> {notes_path}")

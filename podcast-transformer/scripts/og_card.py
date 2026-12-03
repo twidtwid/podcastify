@@ -194,7 +194,7 @@ def generate_og_card(package: dict[str, Any], out_path: Path, public_base: str =
     if left_bits:
         draw.text((x0, 580), "  ·  ".join(left_bits), font=foot_font, fill=MUTED)
     domain = urlparse(public_base).netloc or public_base.replace("https://", "").split("/")[0]
-    if domain:
+    if domain and not domain.startswith(("localhost", "127.")):
         dw = _text_w(draw, domain, foot_font)
         draw.text((x1 - dw, 580), domain, font=foot_font, fill=MUTED)
 

@@ -1,5 +1,49 @@
 # Changelog
 
+## 1.1.0 - 2026-12-03
+
+Entity links
+
+- Optional enrichment keys: `EXA_API_KEY` finds the Wikipedia, official or profile page for people, companies, products and books, with a one-line bio per person; `FIRECRAWL_API_KEY` adds X handles that Firecrawl Alexandria confirms by name and current employer. Wikidata supplies X handles for anyone with a Wikipedia page. No confirmed handle, no X link.
+- Fixes "Apple" linking to the fruit: the keyless Wikipedia exact-title fallback now runs for people only.
+- Entity names are corrected from their encyclopedia title ("Alexander Wang" becomes Alexandr Wang); speakers are never renamed.
+- The build warns when links are thin, and fails below 75% coverage when Exa is configured.
+
+New inputs
+
+- Adds the `omny` provider: any `omny.fm/shows/<show>/<episode>` page. Uses the publisher's own transcript with speaker turns and per-turn timestamps, the clip's title, date, duration and show notes. A leading run of network-ident stingers is dropped.
+- Adds the `apple_podcasts` provider: an Apple Podcasts episode URL (`…?i=<episode id>`) is routed through the episode's audio enclosure to a supported host (today: Omny). An unsupported host fails with a message that names it. A show URL without `?i=` is rejected before any fetch.
+- Adds the Ground Truths (Eric Topol) provider.
+- Machine transcripts with `Speaker 1:` labels: after the real names are mapped, one-word backchannels from an unmapped label fold into the turn before them, and a leftover credits voice is labelled `Announcer`. `transcript_lint` accepts numbered labels.
+
+Models
+
+- One client for every model call (`llm_client.py`): Ollama local, Ollama Cloud, and OpenRouter by model name (`openrouter:<vendor>/<model>`, needs `OPENROUTER_API_KEY`). Token counts and cost for paid calls go to `working/_llm_usage.jsonl`.
+- **Removes the Anthropic API path** (`--draft-backend api`, `--use-api`, the `claude-haiku-4-5` default fallback). The pipeline is local/free by design; a test fails if an Anthropic call comes back.
+- Fixes sharpening silently doing nothing on Ollama Cloud: `gemma4:31b-cloud` wraps its JSON in a code fence, every rewrite was rejected and the draft text shipped unsharpened. Fences are now stripped in the client.
+- Thinking is switched off for every step. `gemma4:e4b-nvfp4` thinks by default and could spend a whole output budget before writing any JSON.
+- A truncated reply or an empty reply now fails the step with a clear message instead of writing half an answer. The draft step checks that the transcript fits the local context before it calls the model.
+
+Speed
+
+- After the cheap parsing steps, the notes, terminology and chapter work run side by side, and per-item sharpen/enrich calls run concurrently (`PODCAST_LLM_CONCURRENCY`, default 4). `--sequential` restores one-at-a-time.
+- Local models are warmed during parsing and kept loaded between steps (`PODCAST_OLLAMA_KEEP_ALIVE`); steps that share a model now share its context size, so Ollama does not reload it.
+- Step timing is logged in-process (two fewer subprocesses per step).
+
+Pages
+
+- Phone layout: the briefing leads with the thesis and takeaways, with host/guest cards after them; the transcript's chapter list is a closed drawer above the text instead of a full screen of links; the top bar no longer overlaps its tabs.
+- Readability: darker secondary text in both themes, balanced headings, a calmer title size, larger evidence text, visible keyboard focus.
+- Generated chapters take their times from the transcript's own timestamps when it has them, instead of the model's guessed minute marks.
+- `add_illo.py` stores the picture in `source/` and the renderer inlines it, so it survives every re-render. `--remove` takes it out.
+- Links are rendered only for `http(s)` URLs. The sidecar never records an absolute input path. With no `PODCAST_PUBLIC_BASE_URL`, pages carry no `localhost` URL.
+- `?theme=dark` / `?theme=light` on either page sets the theme for that view.
+
+Housekeeping
+
+- `requirements-dev.txt` pins Pillow and pytest. `extract_one.py` runs from any working directory; SKILL.md shows the path-robust invocation.
+- Library index: fixes double-escaped titles, an unescaped date line, and a crash on numeric episode numbers.
+
 ## 1.0.4 - 2026-05-24
 
 - Adds the `youtube_captions` provider — yt-dlp-powered fallback for episodes whose publisher isn't directly supported and for fresh tim.blog episodes before the transcript page is posted. Includes anonymous SPEAKER_NN turns so `resolve_speaker_aliases` can map participants downstream, HH:MM:SS chapter formatting past the one-hour mark, fallbacks across `/opt/homebrew/bin`, `/usr/local/bin`, `~/homebrew/bin`, and `~/.local/bin` when yt-dlp isn't on PATH, and a `_clean_youtube_vtt` that preserves non-adjacent repeated utterances instead of globally deduping.

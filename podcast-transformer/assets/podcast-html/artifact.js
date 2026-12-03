@@ -1,5 +1,21 @@
 const PodcastArtifacts = (() => {
-  const data = () => JSON.parse(document.getElementById("episode-data").textContent);
+  // Only http(s) links are ever rendered as hrefs. The package is built from
+  // scraped pages and model output, so a `javascript:` or `data:` URL in it
+  // must never become a live link.
+  const safeUrl = (url) => (/^https?:\/\//i.test(String(url || "").trim()) ? String(url).trim() : "");
+  const data = () => {
+    const model = JSON.parse(document.getElementById("episode-data").textContent);
+    if (model.episode) model.episode.episode_url = safeUrl(model.episode.episode_url);
+    ["terms", "links", "read_next"].forEach((key) => {
+      (model[key] || []).forEach((item) => {
+        if (!item) return;
+        item.url = safeUrl(item.url);
+        item.x_url = /^https:\/\/(x|twitter)\.com\/[A-Za-z0-9_]{1,15}$/.test(String(item.x_url || "")) ? item.x_url : "";
+      });
+    });
+    model.links = (model.links || []).filter((l) => l && l.url);
+    return model;
+  };
   const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (ch) => ({
     "&": "&amp;",
     "<": "&lt;",
@@ -110,8 +126,27 @@ const PodcastArtifacts = (() => {
           </div>
           <div class="search-status" id="search-status" aria-live="polite"></div>
         </div>
-        ${chapters.length ? `<p class="t-rail-label">Chapters</p><ol class="t-rail-list">${items}</ol>` : ""}
+        ${chapters.length ? `
+        <details class="t-rail-chapters" open>
+          <summary class="t-rail-label">Chapters <span class="count">${chapters.length}</span></summary>
+          <ol class="t-rail-list">${items}</ol>
+        </details>` : ""}
       </aside>`;
+  }
+
+  // Hero illustration registered by add_illo.py. The image arrives as a
+  // data URI in the briefing payload; anything else is ignored.
+  function illoFigure(illo) {
+    if (!illo || !/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+\/=]+$/.test(illo.src || "")) return "";
+    const caption = [
+      illo.caption ? esc(illo.caption) : "",
+      illo.credit ? `<span class="illo-credit">${esc(illo.credit)}</span>` : "",
+    ].filter(Boolean).join(" ");
+    return `
+            <figure class="card illo-hero">
+              <img src="${illo.src}" alt="${esc(illo.caption || "Editorial illustration for this episode")}">
+              ${caption ? `<figcaption>${caption}</figcaption>` : ""}
+            </figure>`;
   }
 
   // ─── At-a-glance studio (investor briefing) ──────────────────────
@@ -182,7 +217,7 @@ const PodcastArtifacts = (() => {
           <li class="entity" data-cat="${esc(cat)}">
             <span class="dot" aria-hidden="true"></span>
             <div>
-              <div class="name-row">${nameMarkup}</div>
+              <div class="name-row">${nameMarkup}${xLink(t.x_url)}</div>
               ${t.notes ? `<div class="note">${esc(t.notes)}</div>` : ""}
             </div>
           </li>`;
@@ -196,6 +231,12 @@ const PodcastArtifacts = (() => {
     return sections.join("");
   }
 
+  function xLink(url) {
+    if (!url) return "";
+    const handle = url.replace(/^https:\/\/(x|twitter)\.com\//, "");
+    return ` <a class="x-handle" href="${esc(url)}"${extAttrs(url)}>@${esc(handle)}</a>`;
+  }
+
   function personProfiles(model, names) {
     // Return an ordered list of {name, notes, url} for the given names,
     // using terminology entries for the bio + link, and falling back to
@@ -206,14 +247,14 @@ const PodcastArtifacts = (() => {
     for (const name of names) {
       const term = termByName.get(name);
       if (!term) {
-        out.push({ name, notes: "", url: "" });
+        out.push({ name, notes: "", url: "", x_url: "" });
         continue;
       }
       const link = term.url || (model.links || []).find((l) => {
         const labelLower = (l.label || "").toLowerCase();
         return labelLower.includes(name.toLowerCase()) || labelLower.includes(name.split(" ")[0].toLowerCase());
       })?.url || "";
-      out.push({ name: term.term, notes: term.notes || "", url: link });
+      out.push({ name: term.term, notes: term.notes || "", url: link, x_url: term.x_url || "" });
     }
     return out;
   }
@@ -221,7 +262,7 @@ const PodcastArtifacts = (() => {
   function profileBlock(profile, isFirst) {
     return `
       ${isFirst ? "" : '<hr class="profile-divider">'}
-      <p class="guest-name">${esc(profile.name)}</p>
+      <p class="guest-name">${esc(profile.name)}${xLink(profile.x_url)}</p>
       ${profile.notes ? `<p class="guest-bio">${esc(profile.notes)}</p>` : ""}
       ${profile.url ? `<a class="link" href="${esc(profile.url)}"${extAttrs(profile.url)}>${esc(profile.url.replace(/^https?:\/\//, "").replace(/\/$/, ""))} ↗</a>` : ""}`;
   }
@@ -302,6 +343,8 @@ const PodcastArtifacts = (() => {
               <blockquote class="thesis-quote">${esc(bottomLine)}</blockquote>
             </section>` : ""}
 
+          ${illoFigure(model.illo)}
+
           ${takeawayTiles ? `
             <section class="card">
               <h2 class="card-title">What to take away</h2>
@@ -358,7 +401,7 @@ const PodcastArtifacts = (() => {
       const kind = hostSet.has(turn.speaker) ? "host" : "guest";
       const speakerLabel = turn.show_speaker === false ? "" : `<span class="speaker">${esc(turn.speaker)}</span>`;
       body.push(`
-        <article class="turn" id="${esc(turn.id)}" data-speaker="${esc(turn.speaker)}" data-speaker-kind="${kind}" data-search="${esc(`${turn.speaker} ${turn.text}`.toLowerCase())}">
+        <article class="turn" id="${esc(turn.id)}" data-speaker="${esc(turn.speaker)}" data-speaker-kind="${kind}">
           <p>${speakerLabel}${esc(turn.text)}</p>
         </article>`);
     });
@@ -443,14 +486,31 @@ const PodcastArtifacts = (() => {
     try { window.localStorage.setItem(THEME_KEY, dark ? "dark" : "light"); } catch (e) {}
   }
   function applyStoredTheme() {
-    // Light by default; never auto-follow the OS — only an explicit prior choice.
-    document.body.classList.toggle("dark", readTheme() === "dark");
+    // Light by default; never auto-follow the OS — only an explicit prior
+    // choice, or `?theme=dark|light` on the URL (for sharing a dark link).
+    const forced = /[?&]theme=(dark|light)\b/.exec(window.location.search || "");
+    document.body.classList.toggle("dark", (forced ? forced[1] : readTheme()) === "dark");
   }
   function wireThemeToggle(root) {
     const btn = root.querySelector("[data-theme-toggle]");
     if (!btn) return;
     applyTheme(document.body.classList.contains("dark"));
     btn.addEventListener("click", () => applyTheme(!document.body.classList.contains("dark")));
+  }
+
+  // On a phone the chapter list would fill the first two screens before the
+  // transcript starts, so it opens as a closed drawer there and closes again
+  // after a chapter is picked. On a wide screen it is a plain open rail.
+  function wireChapterDrawer(root) {
+    const drawer = root.querySelector("details.t-rail-chapters");
+    if (!drawer || !window.matchMedia) return;
+    const narrow = window.matchMedia("(max-width: 980px)");
+    const sync = () => { drawer.open = !narrow.matches; };
+    sync();
+    narrow.addEventListener?.("change", sync);
+    drawer.addEventListener("click", (event) => {
+      if (narrow.matches && event.target.closest(".chapter-nav-item")) drawer.open = false;
+    });
   }
 
   function wireInspectorToggle(root) {
@@ -562,15 +622,31 @@ const PodcastArtifacts = (() => {
       setCurrent(next);
     };
 
+    // Lowercased text per turn, built once on first search. A keystroke then
+    // rewrites only turns that held marks or now match, not all of them.
+    let haystacks = null;
+    let marked = new Set();
     const runSearch = () => {
       const q = input.value.trim();
       const regex = q ? new RegExp(escapeRegex(q), "gi") : null;
-      turns.forEach((t) => markTurn(t, regex));
-      allMarks = qsa("mark", root);
+      if (!haystacks) haystacks = turns.map((t) => (t.querySelector("p")?.textContent || "").toLowerCase());
+      const needle = q.toLowerCase();
+      const next = new Set();
+      turns.forEach((t, i) => {
+        const hit = Boolean(q) && haystacks[i].includes(needle);
+        if (hit) next.add(t);
+        if (hit || marked.has(t)) markTurn(t, hit ? regex : null);
+      });
+      marked = next;
+      allMarks = qsa(".turn mark", root);
       setCurrent(allMarks.length ? 0 : -1);
     };
 
-    input.addEventListener("input", runSearch);
+    let searchTimer = null;
+    input.addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(runSearch, 120);
+    });
     input.addEventListener("keydown", (event) => {
       if (event.key !== "Enter") return;
       if (!allMarks.length) return;
@@ -610,6 +686,7 @@ const PodcastArtifacts = (() => {
       wireJumpLinks(root);
       wireSearch(root, "transcript");
       wireScrollSpy(root);
+      wireChapterDrawer(root);
       wireThemeToggle(root);
     },
     renderGlanceDashboard(targetId) {

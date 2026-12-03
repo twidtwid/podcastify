@@ -38,13 +38,13 @@ import json
 import re
 import sys
 import urllib.error
-import urllib.request
 from pathlib import Path
 
 from pipeline_config import (
     DRAFT_MODEL as DEFAULT_MODEL,
-    OLLAMA_URL,
+    DRAFT_NUM_CTX,
 )
+import llm_client
 
 # A diarization placeholder label: bare `SPEAKER`, or `SPEAKER` + an optional
 # separator + digits (`SPEAKER_00`, `SPEAKER 1`, `SPEAKER-12`). Case-insensitive.
@@ -53,7 +53,9 @@ GENERIC_LABEL_RE = re.compile(r"^SPEAKER(?:[ _-]?\d+)?$", re.IGNORECASE)
 # How much labeled transcript to show the model. ~12k chars ≈ 10 minutes of
 # dialog — enough turns from every speaker for the model to tell them apart.
 TRANSCRIPT_HEAD_CHARS = 12000
-NUM_CTX = 16384
+# Same window as every other draft-model call. Ollama reloads a model when
+# num_ctx changes between calls, which cost a cold load per step.
+NUM_CTX = DRAFT_NUM_CTX
 NUM_PREDICT = 600
 
 SYSTEM_PROMPT = """You map anonymous transcript speaker labels to real people.
@@ -76,26 +78,10 @@ Rules:
 
 
 def call_ollama_json(model: str, user_prompt: str) -> str:
-    body = json.dumps({
-        "model": model,
-        "stream": False,
-        "format": "json",
-        "options": {
-            "temperature": 0.1,
-            "num_ctx": NUM_CTX,
-            "num_predict": NUM_PREDICT,
-        },
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        OLLAMA_URL, data=body, headers={"content-type": "application/json"},
+    return llm_client.chat_json(
+        model, SYSTEM_PROMPT, user_prompt,
+        num_ctx=NUM_CTX, num_predict=NUM_PREDICT, temperature=0.1, timeout=120,
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    return payload.get("message", {}).get("content", "")
 
 
 def _parse_json_tolerant(raw: str) -> dict:
@@ -207,6 +193,47 @@ def merge_turns(turns: list[dict]) -> list[dict]:
     return merged
 
 
+# A leftover anonymous label that speaks less than this share of the episode
+# is not a participant: it is the voice that reads the credits or an ad.
+ANNOUNCER_MAX_SHARE = 0.03
+ANNOUNCER_LABEL = "Announcer"
+# A leftover turn this short is a backchannel ("Right.", "Mm-hmm.") that the
+# diarizer split out of someone else's turn.
+BACKCHANNEL_MAX_WORDS = 3
+
+
+def settle_leftover_labels(turns: list[dict]) -> list[dict]:
+    """Tidy anonymous labels the model could not map to a participant.
+
+    Machine transcripts (Omny, Substack) give the credits voice and stray
+    backchannels their own speaker ids. After the real participants are
+    named, a leftover `Speaker 3:` turn reads as a pipeline failure. A
+    leftover turn of a few words folds into the turn before it; a leftover
+    label with a tiny share of the words becomes "Announcer". A leftover
+    label that talks a lot is a real unidentified person and is left alone.
+    """
+    total = sum(_word_count(t.get("text", "")) for t in turns) or 1
+    share: dict[str, int] = {}
+    for turn in turns:
+        label = (turn.get("speaker") or "").strip()
+        if is_generic_label(label):
+            share[label] = share.get(label, 0) + _word_count(turn.get("text", ""))
+    minor = {label for label, words in share.items() if words / total < ANNOUNCER_MAX_SHARE}
+    if not minor:
+        return turns
+    settled: list[dict] = []
+    for turn in turns:
+        turn = dict(turn)
+        label = (turn.get("speaker") or "").strip()
+        if label in minor:
+            if settled and _word_count(turn.get("text", "")) <= BACKCHANNEL_MAX_WORDS:
+                turn["speaker"] = settled[-1].get("speaker")
+            else:
+                turn["speaker"] = ANNOUNCER_LABEL
+        settled.append(turn)
+    return merge_turns(settled)
+
+
 def apply_aliases(turns: list[dict], alias_map: dict[str, str]) -> list[dict]:
     relabeled = []
     for turn in turns:
@@ -215,7 +242,7 @@ def apply_aliases(turns: list[dict], alias_map: dict[str, str]) -> list[dict]:
         if label in alias_map:
             turn["speaker"] = alias_map[label]
         relabeled.append(turn)
-    return merge_turns(relabeled)
+    return settle_leftover_labels(merge_turns(relabeled))
 
 
 def turns_to_transcript(turns: list[dict]) -> str:
@@ -305,8 +332,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             raw = call_ollama_json(args.model, user_prompt)
             alias_map = validate_map(_parse_json_tolerant(raw), labels, participants)
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
-                OSError, json.JSONDecodeError, ValueError) as exc:
+        except (llm_client.LLMError, urllib.error.HTTPError, urllib.error.URLError,
+                TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
             print(f"resolve_speaker_aliases: model call failed ({exc})",
                   file=sys.stderr)
 

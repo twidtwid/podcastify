@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,10 +29,18 @@ def sha256_file(path: Path) -> str:
 
 
 def rel_or_abs(path: Path, base: Path) -> str:
-    try:
-        return str(path.resolve().relative_to(base.resolve()))
-    except ValueError:
-        return str(path)
+    """Path of an input as recorded in the sidecar. Never absolute: the
+    sidecar ships in `final/` and a home-directory path in it leaks the
+    author's machine layout. Inputs live in the episode's `source/` or
+    `working/` dir, one level above `base` (`final/`), so record them
+    relative to the episode root; anything else is recorded by name only."""
+    resolved = path.resolve()
+    for root in (base.resolve(), base.resolve().parent):
+        try:
+            return str(resolved.relative_to(root))
+        except ValueError:
+            continue
+    return path.name
 
 
 def input_for_path(path_value: str, input_type: str, base: Path) -> dict[str, Any]:
@@ -146,9 +155,13 @@ def load_json(path: Path) -> dict[str, Any]:
 def write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     data["updated_at"] = utc_now()
-    with path.open("w", encoding="utf-8") as fh:
+    # Write-then-rename: a reader running beside this step sees the old file
+    # or the new one, never half of one.
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
         json.dump(data, fh, indent=2, ensure_ascii=False)
         fh.write("\n")
+    os.replace(tmp, path)
 
 
 def require_dict(data: dict[str, Any], key: str, errors: list[str]) -> dict[str, Any]:

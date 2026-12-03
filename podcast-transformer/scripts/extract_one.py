@@ -8,31 +8,37 @@ authored notes.json, rendered HTML artifacts, validators all green.
 Every step is instrumented with `pipeline_log.py` so the harness can score
 total wall-clock plus the script-vs-LLM split.
 
-Pipeline (subprocess calls, all instrumented via pipeline_log.py):
+Pipeline (each step is timed in working/_pipeline_metrics.jsonl):
 
    0. url_ingest                for supported URLs, assemble source package
    1. parse_source              derive metadata, chapters, links, slug
    2. fetch_transcript          advanced browse-cli fallback (skip if prepared)
-   3. capture_article_title     pull canonical title before trim
-   4. trim_substack_article_body
-   5. convert_transcript        scrape format → canonical Speaker: text
-   6. sidecar_init              bootstrap metadata.sidecar.json
-   7. sidecar_chapters          populate episode.chapters from parsed JSON
-   8. extract_entity_links      harvest show-notes URLs from source file
-   9. draft_notes               LLM call: notes.json (Ollama default)
-  10. promote_notes             rename .draft.json → episode.notes.json,
-                                  force short_title = canonical title
-  11. sharpen_notes             LLM call: per-item topic + takeaway rewrite
-  12. anchor_chapters           proportional within-turn chapter queries
-  13. splice_chapter_queries    splice into notes.json
-  14. populate_terminology      LLM call: enumerate people/orgs/books/concepts
-  15. merge_terminology_urls    attach show-notes URLs to terminology
-  16. enrich_terminology        LLM call: categorize + describe bare entries
-  17. podcast_build all         render HTML + run validators
+      capture_article_title, trim_substack_article_body, convert_transcript
+   3. resolve_speakers          LLM call (skipped when host + guest are known)
+      resolve_speaker_aliases   LLM call (only for "Speaker N" transcripts)
+      sidecar_init              bootstrap metadata.sidecar.json
+   4. sidecar_chapters          populate episode.chapters from parsed JSON
+   5. extract_entity_links      harvest show-notes URLs from source file
 
-Usage:
-  python3 scripts/extract_one.py <source_file> [--out-root DIR] [--slug SLUG]
-                                  [--skip-fetch] [--keep-existing]
+  Then three chains run side by side (`--sequential` runs them in turn):
+
+   notes        draft_notes → promote_notes → sharpen_notes (per-item calls,
+                run concurrently) → anchor_chapters → splice_chapter_queries
+   terminology  populate_terminology → merge_terminology_urls →
+                enrich_terminology → resolve_terminology_urls (Exa + Wikidata)
+   chapters     generate_chapters --draft-only (only when the publisher
+                gave no chapter list)
+
+   6. apply_generated_chapters  write drafted chapters to sidecar + notes
+   7. podcast_build all         render HTML + run the four validators
+
+Models and backends: pipeline_config.py and llm_client.py. Ollama local by
+default; Ollama Cloud or OpenRouter by model name. No Anthropic backend.
+
+Usage (any working directory; stdlib only, Python 3.10+):
+  extract_one.py <url-or-source-file> [--out-root DIR] [--slug SLUG]
+                                      [--skip-fetch] [--keep-existing]
+                                      [--sequential] [--show-config]
 
 Defaults:
   --out-root  podcast-output
@@ -48,13 +54,27 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO_ROOT / "podcast-transformer" / "scripts"
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
+import llm_client  # noqa: E402
+import pipeline_log  # noqa: E402
+from pipeline_config import (  # noqa: E402
+    DRAFT_MODEL,
+    DRAFT_NUM_CTX,
+    SHARPEN_MODEL,
+    SHARPEN_NUM_CTX,
+)
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,80}$")
 GENERIC_LABEL_RE = re.compile(r"^SPEAKER(?:[ _-]?\d+)?$", re.IGNORECASE)
 
@@ -164,50 +184,62 @@ def can_skip_resolve_speakers(args: argparse.Namespace, parsed: dict) -> bool:
     return bool(args.host and args.guest)
 
 
-def run(cmd: list[str], *, episode_dir: Optional[Path] = None,
-        stdout_path: Optional[Path] = None) -> subprocess.CompletedProcess:
-    """Subprocess wrapper that streams output and raises on non-zero exit."""
-    env = os.environ.copy()
-    if episode_dir is not None:
-        env["PT_EPISODE_DIR"] = str(episode_dir)
-    print(f"  $ {' '.join(cmd)}", file=sys.stderr)
-    if stdout_path is not None:
-        with stdout_path.open("wb") as fh:
-            result = subprocess.run(cmd, env=env, stdout=fh, stderr=subprocess.PIPE)
-        if result.stderr:
-            sys.stderr.write(result.stderr.decode("utf-8", errors="replace"))
-    else:
-        result = subprocess.run(cmd, env=env, capture_output=True)
-        if result.stdout:
-            sys.stderr.write(result.stdout.decode("utf-8", errors="replace"))
-        if result.stderr:
-            sys.stderr.write(result.stderr.decode("utf-8", errors="replace"))
+# One lock keeps a finished subprocess's output in one block when the model
+# chains run side by side.
+_OUTPUT_LOCK = threading.Lock()
+# No step should run longer than this; a hung subprocess must not hang the run.
+STEP_TIMEOUT_SECONDS = 1800
+
+
+def run(cmd: list[str], *, stdout_path: Optional[Path] = None,
+        timeout: float = STEP_TIMEOUT_SECONDS) -> subprocess.CompletedProcess:
+    """Subprocess wrapper that relays output and raises on non-zero exit."""
+    try:
+        if stdout_path is not None:
+            with stdout_path.open("wb") as fh:
+                result = subprocess.run(cmd, stdout=fh, stderr=subprocess.PIPE, timeout=timeout)
+            output = result.stderr
+        else:
+            result = subprocess.run(cmd, capture_output=True, timeout=timeout)
+            output = (result.stdout or b"") + (result.stderr or b"")
+    except subprocess.TimeoutExpired as exc:
+        raise StepError(f"{Path(cmd[1]).name if len(cmd) > 1 else cmd[0]} timed out after {timeout:.0f}s") from exc
+    with _OUTPUT_LOCK:
+        print(f"  $ {' '.join(cmd)}", file=sys.stderr)
+        if output:
+            sys.stderr.write(output.decode("utf-8", errors="replace"))
     if result.returncode != 0:
-        raise StepError(f"{cmd[0]} exited {result.returncode}")
+        name = Path(cmd[1]).name if len(cmd) > 1 else cmd[0]
+        raise StepError(f"{name} exited {result.returncode}")
     return result
 
 
+def _log_event(episode_dir: Path, record: dict) -> None:
+    """Append one metrics record. Logging must never break a step."""
+    try:
+        with _OUTPUT_LOCK:
+            pipeline_log._append(pipeline_log._metrics_path(episode_dir), {
+                **record,
+                "ts": time.time(),
+                "iso": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
+            })
+    except OSError as exc:
+        print(f"  (metrics log write failed: {exc})", file=sys.stderr)
+
+
 def step(name: str, kind: str, episode_dir: Path, fn, *, note: str = ""):
-    """Bracket a step in pipeline_log.py calls and run `fn`. fn must take no
-    args; it returns whatever it wants (we ignore)."""
-    run([sys.executable, str(SCRIPTS / "pipeline_log.py"), "start",
-         name, "--kind", kind, "--episode-dir", str(episode_dir),
-         "--note", note])
+    """Run `fn` and record its start, end, status and duration in
+    working/_pipeline_metrics.jsonl. fn takes no args."""
+    _log_event(episode_dir, {"event": "start", "step": name, "kind": kind, "note": note})
     t0 = time.time()
     try:
         fn()
-        status = "ok"
     except Exception as e:
-        status = f"fail: {type(e).__name__}: {e}"
-        run([sys.executable, str(SCRIPTS / "pipeline_log.py"), "end",
-             name, "--episode-dir", str(episode_dir),
-             "--status", status])
+        _log_event(episode_dir, {"event": "end", "step": name,
+                                 "status": f"fail: {type(e).__name__}: {e}", "note": ""})
         raise
-    finally:
-        elapsed = time.time() - t0
-    run([sys.executable, str(SCRIPTS / "pipeline_log.py"), "end",
-         name, "--episode-dir", str(episode_dir), "--status", status,
-         "--note", f"{elapsed:.1f}s"])
+    _log_event(episode_dir, {"event": "end", "step": name, "status": "ok",
+                             "note": f"{time.time() - t0:.1f}s"})
 
 
 def fetch_transcript(canonical_url: str, raw_path: Path) -> None:
@@ -226,7 +258,7 @@ def fetch_transcript(canonical_url: str, raw_path: Path) -> None:
     cmd = [browse_cli, "--wait", "5000", url]
     print(f"  $ {' '.join(cmd)}", file=sys.stderr)
     with raw_path.open("wb") as fh:
-        result = subprocess.run(cmd, stdout=fh, stderr=subprocess.PIPE)
+        result = subprocess.run(cmd, stdout=fh, stderr=subprocess.PIPE, timeout=180)
     if result.stderr:
         sys.stderr.write(result.stderr.decode("utf-8", errors="replace"))
     if result.returncode != 0:
@@ -365,15 +397,12 @@ def main(argv: list[str] | None = None) -> int:
                    help="explicit guest name; repeatable (first guest is the headline guest)")
     p.add_argument("--draft-model", default=None,
                    help="model alias for draft_notes. Default: $PODCAST_DRAFT_MODEL (gemma4:e4b-nvfp4).")
-    p.add_argument("--draft-backend", choices=["ollama", "api"], default="ollama",
-                   help="draft_notes backend: ollama (local, default) or api (paid Anthropic API)")
-    p.add_argument("--draft-use-api", action="store_true",
-                   help="(deprecated alias for --draft-backend api)")
+    p.add_argument("--sequential", action="store_true",
+                   help="run the notes, terminology and chapter model calls one after another "
+                        "instead of side by side (also: PODCAST_SEQUENTIAL=1)")
     p.add_argument("--show-config", action="store_true",
                    help="dump the active pipeline configuration and exit")
     args = p.parse_args(argv)
-    if args.draft_use_api:
-        args.draft_backend = "api"
     if args.show_config:
         from pipeline_config import print_config
         print_config()
@@ -389,11 +418,12 @@ def main(argv: list[str] | None = None) -> int:
     if prepared_episode_dir is not None and not slug:
         slug = prepared_episode_dir.name
     if not slug:
-        result = subprocess.run(
-            [sys.executable, str(SCRIPTS / "parse_source.py"),
-             str(source_file), "/tmp/_slug_probe", "--print-slug"],
-            capture_output=True, text=True,
-        )
+        with tempfile.TemporaryDirectory(prefix="slug-probe-") as probe_dir:
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS / "parse_source.py"),
+                 str(source_file), probe_dir, "--print-slug"],
+                capture_output=True, text=True, timeout=60,
+            )
         if result.returncode != 0:
             print(f"ERROR: slug derivation failed:\n{result.stderr}", file=sys.stderr)
             return 2
@@ -413,6 +443,18 @@ def main(argv: list[str] | None = None) -> int:
 
     # Reset metrics so each run is clean
     run([sys.executable, str(SCRIPTS / "pipeline_log.py"), "reset", str(episode_dir)])
+    usage_log = episode_dir / "working" / "_llm_usage.jsonl"
+    usage_log.unlink(missing_ok=True)
+    os.environ["PODCAST_LLM_USAGE_LOG"] = str(usage_log)
+
+    # Load the local models now, behind the cheap parsing steps, so the first
+    # real call does not pay a cold load. No-op for cloud backends.
+    warm_models = {args.draft_model or DRAFT_MODEL: DRAFT_NUM_CTX, SHARPEN_MODEL: SHARPEN_NUM_CTX}
+    warmer = threading.Thread(
+        target=llm_client.warm, args=(list(warm_models),),
+        kwargs={"num_ctx_by_model": warm_models}, daemon=True,
+    )
+    warmer.start()
 
     print(f"Episode dir: {episode_dir}", file=sys.stderr)
     print(f"Slug:        {slug}", file=sys.stderr)
@@ -594,26 +636,13 @@ def main(argv: list[str] | None = None) -> int:
          "--source", str(episode_dir / "source" / "_source_input.txt")],
     ))
 
-    # ── 6. draft notes (local Ollama by default; paid API on request) ───
+    # ── 6. draft notes ────────────────────────────────────────────────
     def _draft_notes() -> None:
         cmd = [sys.executable, str(SCRIPTS / "draft_notes.py"),
                str(episode_dir), "--force"]
         if args.draft_model:
             cmd += ["--model", args.draft_model]
-        if args.draft_backend == "api":
-            if not os.environ.get("ANTHROPIC_API_KEY"):
-                raise StepError("--draft-backend api requires ANTHROPIC_API_KEY in env")
-            cmd += ["--use-api"]
-        else:
-            cmd += ["--use-ollama"]
         run(cmd)
-
-    auth_note = {
-        "ollama": "local Ollama (no cloud)",
-        "api": "paid Anthropic API",
-    }[args.draft_backend]
-    step("draft_notes", "script", episode_dir, _draft_notes,
-         note=f"draft via {auth_note}")
 
     # ── 7. promote draft → final, with a length-aware short_title ──────
     # The model drafts a punchy `short_title`. Normally we override it with
@@ -659,19 +688,6 @@ def main(argv: list[str] | None = None) -> int:
         _final_tmp.write_text(json.dumps(notes, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(_final_tmp, final)
 
-    step("promote_notes", "script", episode_dir, _promote)
-
-    # ── 7b. sharpen topics + takeaways via the sharpen-stage model ─────────
-    # Hybrid local-model strategy: a fast small model for the bulky transcript
-    # drafting (PODCAST_DRAFT_MODEL, default gemma4:e4b-nvfp4) and a larger
-    # editorial model for per-item polish (PODCAST_SHARPEN_MODEL, default
-    # qwen3.6:35B-a3b-nvfp4 with think=False — sharp short outputs in seconds).
-    # Both defaults live in pipeline_config.py; the sharpen script reads them
-    # directly when no --model override is given.
-    step("sharpen_notes", "script", episode_dir, lambda: run(
-        [sys.executable, str(SCRIPTS / "sharpen_notes.py"), str(episode_dir)],
-    ), note="LLM call: per-item punchy-rewrite second pass")
-
     # ── 8. anchor chapters (proportional — eliminates duplicate queries) ─
     # Skipped when there are no chapters or no per-turn timestamps
     # (the inline-transcript path doesn't produce _turn_timestamps.json).
@@ -701,8 +717,6 @@ def main(argv: list[str] | None = None) -> int:
             stdout_path=out_path,
         )
 
-    step("anchor_chapters", "script", episode_dir, _anchor)
-
     # ── 9. splice chapter_queries into notes.json ─────────────────────
     def _splice() -> None:
         notes_path = episode_dir / "source" / "episode.notes.json"
@@ -714,57 +728,86 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(notes, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
         )
 
-    step("splice_chapter_queries", "script", episode_dir, _splice)
+    # ── 6-10. the three model-heavy chains ────────────────────────────
+    # They touch disjoint files, so they run side by side:
+    #   notes        draft → promote → sharpen → anchor → splice   (source/episode.notes*.json)
+    #   terminology  populate → merge URLs → enrich → Wikipedia    (sidecar verification.terminology)
+    #   chapters     draft chapter boundaries when the publisher has none
+    #                (working/_generated_chapters.json only)
+    # The chapter draft is applied to the sidecar and notes after the join,
+    # so no two chains ever rewrite the same file. Against a cloud backend
+    # this cuts wall-clock to the slowest chain; a local Ollama runs as many
+    # at once as OLLAMA_NUM_PARALLEL allows and queues the rest.
+    draft_model = args.draft_model or DRAFT_MODEL
 
-    # ── 9b. generate chapters via LLM when the publisher didn't expose any ──
-    # Substack/New Yorker/FoundMyFitness/99pi/Tim Ferriss pages don't embed
-    # YouTube-style `(00:00) Title` chapter timelines in their HTML, so
-    # sidecar.episode.chapters stays empty and the transcript browser's left
-    # rail collapses to just the search box. generate_chapters.py reads the
-    # full transcript and asks the local Gemma model for 8-12 chapter
-    # boundaries with verbatim query phrases for exact turn-anchoring.
-    # No-op when the sidecar already has chapters from another source.
-    step(
-        "generate_chapters", "script", episode_dir,
-        lambda: run([sys.executable, str(SCRIPTS / "generate_chapters.py"),
-                     str(episode_dir)]),
-        note="LLM call: 8-12 chapter boundaries + verbatim anchor queries",
-    )
+    def _notes_chain() -> None:
+        step("draft_notes", "script", episode_dir, _draft_notes,
+             note=f"draft via {llm_client.describe(draft_model)}")
+        step("promote_notes", "script", episode_dir, _promote)
+        # A fast small model drafts from the bulky transcript
+        # (PODCAST_DRAFT_MODEL); a larger editorial model polishes one item
+        # per call (PODCAST_SHARPEN_MODEL). Defaults live in pipeline_config.
+        step("sharpen_notes", "script", episode_dir, lambda: run(
+            [sys.executable, str(SCRIPTS / "sharpen_notes.py"), str(episode_dir)],
+        ), note="LLM calls: per-item punchy-rewrite second pass")
+        step("anchor_chapters", "script", episode_dir, _anchor)
+        step("splice_chapter_queries", "script", episode_dir, _splice)
 
-    # ── 10a. populate terminology via LLM (entity enumeration) ────────
-    step("populate_terminology", "script", episode_dir, lambda: run(
-        [sys.executable, str(SCRIPTS / "populate_terminology.py"),
-         str(episode_dir)],
-    ), note="LLM call: enumerate people/orgs/books/concepts")
+    def _terminology_chain() -> None:
+        step("populate_terminology", "script", episode_dir, lambda: run(
+            [sys.executable, str(SCRIPTS / "populate_terminology.py"),
+             str(episode_dir)],
+        ), note="LLM call: enumerate people/orgs/books/concepts")
+        # `--add-missing` is deliberately NOT passed. populate_terminology
+        # already enumerated the real entities from the transcript; the merge
+        # only ATTACHES show-notes URLs to those. Otherwise publisher chrome
+        # links (privacy, terms, email-protection rewrites) get promoted to
+        # "concept" entries and enrich_terminology invents descriptions.
+        step("merge_terminology_urls", "script", episode_dir, lambda: run(
+            [sys.executable, str(SCRIPTS / "merge_terminology_urls.py"),
+             str(episode_dir)],
+        ))
+        step("enrich_terminology", "script", episode_dir, lambda: run(
+            [sys.executable, str(SCRIPTS / "enrich_terminology.py"),
+             str(episode_dir)],
+        ), note="LLM calls: categorize + describe bare entries")
+        # Bounded network step — failures (404, disambiguation, name
+        # mismatch) just leave the URL empty and the renderer shows text.
+        step("resolve_terminology_urls", "script", episode_dir, lambda: run(
+            [sys.executable, str(SCRIPTS / "resolve_terminology_urls.py"),
+             str(episode_dir)],
+        ), note="HTTP: Exa entity links + Wikidata X handles (Wikipedia fallback)")
 
-    # ── 10b. merge URLs from show-notes link list into terminology ────
-    # NOTE: `--add-missing` is deliberately NOT passed. populate_terminology's
-    # LLM call already enumerated the real entities from the transcript; the
-    # merge step only ATTACHES show-notes URLs to those. Without this guard,
-    # publisher chrome links — Substack's `/privacy`, `/tos`, `/ccpa`, the
-    # Cloudflare email-protection rewrite, "turn on JavaScript" noscript
-    # fallbacks — got promoted to first-class "concept" terminology entries,
-    # which then got hallucinated descriptions by enrich_terminology.
-    step("merge_terminology_urls", "script", episode_dir, lambda: run(
-        [sys.executable, str(SCRIPTS / "merge_terminology_urls.py"),
-         str(episode_dir)],
+    def _chapters_chain() -> None:
+        # Most publisher pages carry no `(00:00) Title` timeline, so the
+        # transcript rail would collapse to a search box. Ask the draft model
+        # for 8-12 boundaries with verbatim anchor phrases. A no-op when the
+        # sidecar already has chapters.
+        step("generate_chapters", "script", episode_dir, lambda: run(
+            [sys.executable, str(SCRIPTS / "generate_chapters.py"),
+             str(episode_dir), "--draft-only"],
+        ), note="LLM call: 8-12 chapter boundaries + verbatim anchor queries")
+
+    chains = [_notes_chain, _terminology_chain, _chapters_chain]
+    if args.sequential or os.environ.get("PODCAST_SEQUENTIAL") == "1":
+        for chain in chains:
+            chain()
+    else:
+        with ThreadPoolExecutor(max_workers=len(chains)) as pool:
+            futures = [pool.submit(chain) for chain in chains]
+            errors = []
+            for future in futures:
+                try:
+                    future.result()
+                except Exception as exc:  # noqa: BLE001 - re-raised below
+                    errors.append(exc)
+            if errors:
+                raise errors[0]
+
+    step("apply_generated_chapters", "script", episode_dir, lambda: run(
+        [sys.executable, str(SCRIPTS / "generate_chapters.py"),
+         str(episode_dir), "--apply"],
     ))
-
-    # ── 10c. enrich entries that landed bare from the show-notes merge ──
-    step("enrich_terminology", "script", episode_dir, lambda: run(
-        [sys.executable, str(SCRIPTS / "enrich_terminology.py"),
-         str(episode_dir)],
-    ), note="LLM call: categorize + describe bare entries")
-
-    # ── 10d. resolve canonical Wikipedia URLs for entries still missing one ──
-    # Show notes from url_ingest bundles rarely include per-entity links, so
-    # without this step the briefing's inspector is all plain text. Bounded
-    # network step — failures (404, disambiguation, name mismatch) just leave
-    # the URL empty and the renderer falls back to plain text.
-    step("resolve_terminology_urls", "script", episode_dir, lambda: run(
-        [sys.executable, str(SCRIPTS / "resolve_terminology_urls.py"),
-         str(episode_dir)],
-    ), note="HTTP: Wikipedia REST summary lookups for people/companies/books")
 
     # ── 11. podcast_build all ─────────────────────────────────────────
     step("podcast_build_all", "script", episode_dir, lambda: run(
