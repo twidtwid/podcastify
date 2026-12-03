@@ -91,9 +91,9 @@ class ResolveSidecarFlowTests(unittest.TestCase):
             self.assertEqual(
                 by_term["Eric Ries"]["url"], "https://en.wikipedia.org/wiki/Eric_Ries"
             )
-            self.assertEqual(
-                by_term["Anthropic"]["url"], "https://en.wikipedia.org/wiki/Anthropic"
-            )
+            # Without Exa, companies are not guessed by exact title ("Apple"
+            # would become the fruit), so the company stays unlinked.
+            self.assertEqual(by_term["Anthropic"]["url"], "")
             # Already-set URL must be preserved untouched.
             self.assertEqual(by_term["Spotify"]["url"], "https://open.spotify.com/")
             # Concept categories are skipped — only person/company/book/org/podcast.
@@ -148,9 +148,10 @@ class LinkCoverageGateTests(unittest.TestCase):
         warnings: list[str] = []
         return podcast_build.link_coverage_findings(terms, resolution, warnings), warnings
 
-    def test_wikipedia_only_resolution_fails_the_build(self) -> None:
-        failures, _ = self._gate([{"term": "Apple", "category": "company", "url": "https://en.wikipedia.org/wiki/Apple"}], {"backend": "wikipedia"})
-        self.assertEqual(len(failures), 1)
+    def test_wikipedia_only_resolution_warns_but_builds(self) -> None:
+        failures, warnings = self._gate([{"term": "Eric Ries", "category": "person", "url": "https://en.wikipedia.org/wiki/Eric_Ries"}], {"backend": "wikipedia"})
+        self.assertEqual(failures, [])
+        self.assertIn("EXA_API_KEY", warnings[-1])
 
     def test_low_coverage_fails_and_names_the_gaps(self) -> None:
         terms = [{"term": f"P{i}", "category": "person", "url": ""} for i in range(3)] + [

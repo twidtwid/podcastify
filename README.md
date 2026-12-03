@@ -220,6 +220,17 @@ These env vars cover the model and location knobs. Defaults work out of the box.
 | `PODCAST_OLLAMA_KEEP_ALIVE` | `30m` | how long Ollama keeps a model loaded after a call |
 | `PODCAST_SEQUENTIAL` | unset | `1` runs the notes, terminology and chapter chains one after another (same as `--sequential`) |
 | `OPENROUTER_API_KEY` | unset | only read when a model name starts with `openrouter:` |
+| `EXA_API_KEY` | unset | optional: richer entity links (see below) |
+| `FIRECRAWL_API_KEY` | unset | optional: confirmed X handles for people (see below); also a rendered-page fallback |
+
+### Optional: enrich the entity links
+
+The briefing's people, companies, products and books link out when a source confirms who they are. Out of the box that is Wikipedia, for people only: an exact-title guess is not safe for companies ("Apple" is the fruit). Add one or both keys for more:
+
+- **`EXA_API_KEY`** ([exa.ai](https://exa.ai)): finds the Wikipedia, official or profile page for every person, company, product and book, adds a one-line bio for each person, and fixes misspellings from the transcript ("Alexander Wang" becomes Alexandr Wang). News articles that only mention a name are never used as its link.
+- **`FIRECRAWL_API_KEY`** ([Firecrawl Alexandria](https://alexandria.firecrawl.dev)): finds a person's X handle by matching their name and current employer. A company's own account is never taken as the person's.
+
+X handles also come from Wikidata, free, for anyone with a Wikipedia page. No confirmed handle means no X link; a guessed one is worse than none. Without the keys the build still succeeds and warns that links are thin. With `EXA_API_KEY` set, the build fails if fewer than 75% of these entities get a link, because that means a lookup broke. A typical episode costs a few cents in Exa searches; Alexandria misses are free.
 
 Dump the active config any time:
 

@@ -401,8 +401,10 @@ def main(argv: list[str] | None = None) -> int:
                 resolved += 1
                 print(f"  {entry['term']!r} -> {url}" + (f" + {hit['x_url']}" if hit.get("x_url") and hit["x_url"] != url else ""))
     else:
-        print("resolve_terminology_urls: EXA_API_KEY not set; Wikipedia exact-title fallback only", file=sys.stderr)
-        for idx, entry in enumerate(candidates):
+        print("resolve_terminology_urls: EXA_API_KEY not set; Wikipedia exact-title fallback for people only", file=sys.stderr)
+        # Exact-title is only trusted for people: for companies and products
+        # it maps "Apple" to the fruit and "Portal" to a disambiguation.
+        for idx, entry in enumerate(c for c in candidates if c.get("category") == "person"):
             term = (entry.get("term") or entry.get("name") or "").strip()
             if not term:
                 continue

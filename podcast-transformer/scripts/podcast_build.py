@@ -660,9 +660,9 @@ def link_coverage_findings(
     terms: list[dict[str, Any]], link_resolution: dict[str, Any] | None, warnings: list[str]
 ) -> list[str]:
     """People, companies, products and books in the inspector should link
-    somewhere. A briefing where most of them are plain text means the
-    resolver failed (no EXA_API_KEY, or a broken lookup) — fail the build
-    instead of shipping it. Each unlinked name is listed as a warning."""
+    somewhere. With Exa enrichment on, a briefing where most of them are
+    plain text means a broken lookup: fail the build instead of shipping
+    it. Without enrichment keys, only warn. Each unlinked name is listed."""
     linkable = [t for t in terms if (t.get("category") or "") in LINKED_CATEGORIES]
     if not linkable:
         return []
@@ -673,10 +673,13 @@ def link_coverage_findings(
     if not link_resolution:
         return []  # a hand-built or fixture package that never ran the resolver
     if link_resolution.get("backend") != "exa":
-        return [
-            "entity links came from the Wikipedia exact-title fallback only; "
-            "set EXA_API_KEY and re-run resolve_terminology_urls.py --refresh"
-        ]
+        # Enrichment keys are optional: without them the briefing still
+        # builds, with fewer links.
+        warnings.append(
+            "entity links came from the Wikipedia fallback only; set EXA_API_KEY "
+            "(and FIRECRAWL_API_KEY for X handles) for richer links"
+        )
+        return []
     if coverage < MIN_LINK_COVERAGE:
         return [
             f"entity link coverage {coverage:.0%} is below {MIN_LINK_COVERAGE:.0%} "

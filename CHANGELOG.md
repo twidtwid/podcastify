@@ -2,6 +2,13 @@
 
 ## 1.1.0 - 2026-12-03
 
+Entity links
+
+- Optional enrichment keys: `EXA_API_KEY` finds the Wikipedia, official or profile page for people, companies, products and books, with a one-line bio per person; `FIRECRAWL_API_KEY` adds X handles that Firecrawl Alexandria confirms by name and current employer. Wikidata supplies X handles for anyone with a Wikipedia page. No confirmed handle, no X link.
+- Fixes "Apple" linking to the fruit: the keyless Wikipedia exact-title fallback now runs for people only.
+- Entity names are corrected from their encyclopedia title ("Alexander Wang" becomes Alexandr Wang); speakers are never renamed.
+- The build warns when links are thin, and fails below 75% coverage when Exa is configured.
+
 New inputs
 
 - Adds the `omny` provider: any `omny.fm/shows/<show>/<episode>` page. Uses the publisher's own transcript with speaker turns and per-turn timestamps, the clip's title, date, duration and show notes. A leading run of network-ident stingers is dropped.
