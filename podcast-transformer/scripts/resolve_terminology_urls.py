@@ -258,6 +258,58 @@ def x_profile_from_wikipedia(wiki_url: str) -> str:
     return ""
 
 
+FIRECRAWL_SCRAPE = "https://api.firecrawl.dev/v2/scrape"
+EMPLOYER_CATEGORIES = {"company", "organization"}
+
+
+def alexandria_person(term: str, employer: str, api_key: str) -> dict:
+    """Look a person up by name + employer in Firecrawl Alexandria (Data
+    Legion). Returns {"x_url", "linkedin_url"} only for a match whose current
+    employer is `employer`; the employer match is what makes the identity
+    safe to link. Misses cost nothing."""
+    body = {"alexandria": {
+        "provider": "datalegion",
+        "capability": "people/enrich-base-no-contact",
+        "options": {"full_name": term, "company": employer, "min_confidence": "moderate",
+                    "include_fields": "full_name,company_name,linkedin_url,socials"},
+    }}
+    req = urllib.request.Request(
+        FIRECRAWL_SCRAPE,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Authorization": f"Bearer {api_key}", "content-type": "application/json", "User-Agent": USER_AGENT},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=EXA_TIMEOUT_SECONDS) as resp:
+            runs = (json.loads(resp.read().decode("utf-8")).get("data") or {}).get("alexandria") or []
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return {}
+    for run in runs:
+        for match in ((run.get("data") or {}).get("matches") or []):
+            person = match.get("person") or {}
+            if not (_name_match(term, person.get("full_name", "")) and _name_match(employer, person.get("company_name", ""))):
+                continue
+            out = {"x_url": "", "linkedin_url": person.get("linkedin_url") or ""}
+            for social in person.get("socials") or []:
+                handle = social.get("username") or ""
+                if social.get("network") == "x" and social.get("current", True) and re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
+                    # A company account is not the person's (Data Legion can
+                    # attach the employer's handle).
+                    if _normalize(handle) != _normalize(employer):
+                        out["x_url"] = f"https://x.com/{handle}"
+                        break
+            return out
+    return {}
+
+
+def employers_for(entry: dict, terminology: list[dict]) -> list[str]:
+    """Companies from this episode's own terminology that the person's bio
+    names, e.g. "CTO of Meta Platforms" -> ["Meta"]. Bounded to two."""
+    notes = entry.get("notes") or ""
+    names = [t.get("term", "") for t in terminology if (t.get("category") or "") in EMPLOYER_CATEGORIES]
+    return [n for n in names if n and re.search(rf"\b{re.escape(n)}\b", notes)][:2]
+
+
 def _first_sentence(text: str) -> str:
     text = re.sub(r"^summary:\s*", "", text.strip(), flags=re.I)
     m = re.match(r"(.+?[.!?])(\s|$)", text)
@@ -300,13 +352,12 @@ def main(argv: list[str] | None = None) -> int:
     ]
     backend = "exa" if api_key else "wikipedia"
     if not candidates:
-        print("resolve_terminology_urls: nothing to do (all resolvable entries already have URLs)")
-        if not args.dry_run:
-            _record_backend(sidecar, sidecar_path, backend)
-        return 0
+        print("resolve_terminology_urls: no entries need a link lookup")
 
     resolved = 0
-    if api_key:
+    if not candidates:
+        pass
+    elif api_key:
         ep = sidecar.get("episode", {}) or {}
         context = f'{ep.get("title", "")}, {ep.get("podcast_title", "")}'
         speakers = set(ep.get("hosts") or []) | set(ep.get("guests") or [])
@@ -366,6 +417,25 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  [{resolved}/{len(candidates)}] {term!r} -> {url}")
 
     print(f"resolve_terminology_urls: matched {resolved} of {len(candidates)} candidates")
+
+    firecrawl_key = (os.environ.get("FIRECRAWL_API_KEY") or "").strip()
+    if firecrawl_key:
+        people = [t for t in terminology if t.get("category") == "person" and not t.get("x_url")]
+        def enrich(entry: dict) -> tuple[dict, dict]:
+            for employer in employers_for(entry, terminology):
+                hit = alexandria_person(entry.get("term", ""), employer, firecrawl_key)
+                if hit:
+                    return entry, hit
+            return entry, {}
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=EXA_WORKERS) as pool:
+            for entry, hit in pool.map(enrich, people):
+                if hit.get("x_url"):
+                    entry["x_url"] = hit["x_url"]
+                    print(f"  {entry['term']!r} + {hit['x_url']} (alexandria)")
+                if hit.get("linkedin_url") and not (entry.get("url") or "").strip():
+                    entry["url"] = hit["linkedin_url"]
+                    entry["url_source"] = "exa"
 
     if not args.dry_run:
         _record_backend(sidecar, sidecar_path, backend)

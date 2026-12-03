@@ -161,5 +161,31 @@ class LinkCoverageGateTests(unittest.TestCase):
         self.assertIn("P0", warnings[0])
 
 
+class AlexandriaTests(unittest.TestCase):
+    def _run(self, resolver, payload):
+        class Resp:
+            def __enter__(self_inner): return self_inner
+            def __exit__(self_inner, *a): return False
+            def read(self_inner): return json.dumps(payload).encode()
+        with mock.patch.object(resolver.urllib.request, "urlopen", return_value=Resp()):
+            return resolver.alexandria_person("Andrew Bosworth", "Meta", "k")
+
+    def test_employer_match_gives_handle_but_company_account_is_rejected(self) -> None:
+        resolver = load_resolver()
+        person = {"full_name": "andrew bosworth", "company_name": "meta", "linkedin_url": "https://www.linkedin.com/in/ab",
+                  "socials": [{"network": "x", "username": "boztank", "current": True}]}
+        hit = self._run(resolver, {"data": {"alexandria": [{"data": {"matches": [{"person": person}]}}]}})
+        self.assertEqual(hit["x_url"], "https://x.com/boztank")
+        person["socials"] = [{"network": "x", "username": "meta", "current": True}]
+        hit = self._run(resolver, {"data": {"alexandria": [{"data": {"matches": [{"person": person}]}}]}})
+        self.assertEqual(hit["x_url"], "")
+
+    def test_other_employer_is_not_a_match(self) -> None:
+        resolver = load_resolver()
+        person = {"full_name": "andrew bosworth", "company_name": "acme plumbing",
+                  "socials": [{"network": "x", "username": "abplumber", "current": True}]}
+        self.assertEqual(self._run(resolver, {"data": {"alexandria": [{"data": {"matches": [{"person": person}]}}]}}), {})
+
+
 if __name__ == "__main__":
     unittest.main()
