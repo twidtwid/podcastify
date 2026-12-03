@@ -24,9 +24,9 @@ What it does:
 
 Usage:
   python3 scripts/populate_terminology.py <episode_dir> [--model M]
-                                          [--num-ctx N] [--use-cli|--use-api]
+                                          [--num-ctx N]
 
-By default this script uses the SAME backend as draft_notes.py.
+Uses the same model and backend as draft_notes.py (see llm_client.py).
 """
 from __future__ import annotations
 
@@ -35,15 +35,14 @@ import json
 import os
 import re
 import sys
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 from pipeline_config import (
     TERMINOLOGY_MODEL as DEFAULT_MODEL,
     TERMINOLOGY_NUM_CTX as DEFAULT_NUM_CTX,
-    OLLAMA_URL,
 )
+import llm_client
 
 SYSTEM_PROMPT = """You are populating the `verification.terminology` array for a podcast briefing page.
 
@@ -124,28 +123,10 @@ Output the JSON object now."""
 
 
 def call_ollama(model: str, system: str, user: str, num_ctx: int) -> str:
-    body = json.dumps({
-        "model": model,
-        "stream": False,
-        "format": "json",
-        "options": {
-            "temperature": 0.3,
-            "num_ctx": num_ctx,
-            "num_predict": 6000,
-        },
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        OLLAMA_URL,
-        data=body,
-        headers={"content-type": "application/json"},
+    return llm_client.chat_json(
+        model, system, user,
+        num_ctx=num_ctx, num_predict=6000, temperature=0.3, timeout=900,
     )
-    with urllib.request.urlopen(req, timeout=900) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    return payload.get("message", {}).get("content", "")
 
 
 def _parse_terminology(raw: str) -> list[dict]:
@@ -376,8 +357,12 @@ def main(argv: list[str] | None = None) -> int:
         transcript=transcript_path.read_text(encoding="utf-8"),
     )
 
-    print(f"Calling Ollama: {args.model} ({len(user_prompt):,} chars)", file=sys.stderr)
-    raw = call_ollama(args.model, SYSTEM_PROMPT, user_prompt, args.num_ctx)
+    print(f"Calling {llm_client.describe(args.model)} ({len(user_prompt):,} chars)", file=sys.stderr)
+    try:
+        raw = call_ollama(args.model, SYSTEM_PROMPT, user_prompt, args.num_ctx)
+    except (llm_client.LLMError, OSError) as exc:
+        print(f"ERROR: terminology model call failed: {exc}", file=sys.stderr)
+        return 2
 
     try:
         new_terms = _parse_terminology(raw)

@@ -28,15 +28,14 @@ import json
 import os
 import re
 import sys
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 from pipeline_config import (
     ENRICH_MODEL as DEFAULT_MODEL,
     ENRICH_NUM_CTX as DEFAULT_NUM_CTX,
-    OLLAMA_URL,
 )
+import llm_client
 
 VALID_CATEGORIES = {
     "person", "company", "organization", "book", "paper",
@@ -80,29 +79,10 @@ Exactly the JSON object. No markdown fence. No commentary.
 
 
 def call_ollama(model: str, system: str, user: str, num_ctx: int) -> str:
-    body = json.dumps({
-        "model": model,
-        "stream": False,
-        "format": "json",
-        "think": False,
-        "options": {
-            "temperature": 0.3,
-            "num_ctx": num_ctx,
-            "num_predict": 400,
-        },
-        "messages": [
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        OLLAMA_URL,
-        data=body,
-        headers={"content-type": "application/json"},
+    return llm_client.chat_json(
+        model, system, user,
+        num_ctx=num_ctx, num_predict=400, temperature=0.3, timeout=120, think=False,
     )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    return payload.get("message", {}).get("content", "")
 
 
 def transcript_context(transcript: str, term: str, window: int = 700) -> str:
@@ -136,8 +116,10 @@ def enrich(model: str, term: dict, transcript: str, num_ctx: int) -> dict | None
         payload = json.loads(raw)
     except json.JSONDecodeError:
         return None
-    cat = (payload.get("category") or "").lower().strip()
-    notes = (payload.get("notes") or "").strip()
+    if not isinstance(payload, dict):
+        return None
+    cat = str(payload.get("category") or "").lower().strip()
+    notes = str(payload.get("notes") or "").strip()
     if cat not in VALID_CATEGORIES:
         # Fall back to concept if the model returned something off-spec
         cat = "concept"
@@ -174,17 +156,24 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"enriching {len(to_enrich)} of {len(terms)} entries via {args.model}...",
           file=sys.stderr)
+    # One independent call per entry, run on a small thread pool. A failed
+    # call leaves that entry bare instead of ending the step.
+    results = llm_client.map_concurrent(
+        lambda term: enrich(args.model, term, transcript, args.num_ctx), to_enrich
+    )
     fixed = 0
-    for i, term in enumerate(to_enrich):
-        print(f"  [{i+1}/{len(to_enrich)}] {term.get('term','?')!r}...", file=sys.stderr, end=" ")
-        result = enrich(args.model, term, transcript, args.num_ctx)
+    for term, result in zip(to_enrich, results):
+        label = term.get("term", "?")
+        if isinstance(result, Exception):
+            print(f"  {label!r}: call failed, left bare ({result})", file=sys.stderr)
+            continue
         if result is None:
-            print("(skipped — empty/invalid model output)", file=sys.stderr)
+            print(f"  {label!r}: skipped (empty/invalid model output)", file=sys.stderr)
             continue
         old_cat = term.get("category", "")
         term["category"] = result["category"]
         term["notes"] = result["notes"]
-        print(f"→ {result['category']!r} (was {old_cat!r})", file=sys.stderr)
+        print(f"  {label!r} → {result['category']!r} (was {old_cat!r})", file=sys.stderr)
         fixed += 1
 
     if fixed == 0:

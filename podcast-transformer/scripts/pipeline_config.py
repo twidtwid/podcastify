@@ -1,6 +1,8 @@
-"""Pipeline configuration — three knobs, sensible defaults.
+"""Pipeline configuration — a few knobs, sensible defaults.
 
-The pipeline uses local Ollama models in two roles:
+The pipeline uses two model roles. Each is an Ollama model name (local, or
+Ollama Cloud such as `gemma4:31b-cloud`) or an OpenRouter model written as
+`openrouter:<vendor>/<model>` (see `llm_client.py`):
 
 - `PODCAST_DRAFT_MODEL`   — bulk content generation. Used by `draft_notes.py`
                              and `populate_terminology.py`. Default: a fast
@@ -16,8 +18,17 @@ And one endpoint:
                              Ollama on your LAN if you don't want the heavy
                              models locally.
 
-Override via env vars. Context-window numbers and the paid-API fallback
-model name are plain Python constants below — edit if you swap models.
+Two speed knobs:
+
+- `PODCAST_LLM_CONCURRENCY` — how many per-item calls (sharpen, enrich) run
+                             at once. Default 4. Local Ollama only runs as
+                             many as `OLLAMA_NUM_PARALLEL` allows and queues
+                             the rest, so a higher number is harmless there.
+- `PODCAST_OLLAMA_KEEP_ALIVE` — how long Ollama keeps a model loaded after a
+                             call. Default 30m, so no step pays a cold load.
+
+Override via env vars. Context-window numbers are plain Python constants
+below — edit if you swap models. There is no Anthropic backend by design.
 
 Precedence: CLI flag > env var > constant default.
 """
@@ -30,10 +41,19 @@ def _env_str(key: str, default: str) -> str:
     return (os.environ.get(key) or "").strip() or default
 
 
+def _env_int(key: str, default: int) -> int:
+    try:
+        return max(1, int((os.environ.get(key) or "").strip()))
+    except ValueError:
+        return default
+
+
 # ── User-facing knobs (env-overridable) ───────────────────────────────
 OLLAMA_URL: str = _env_str("PODCAST_OLLAMA_URL", "http://localhost:11434/api/chat")
 DRAFT_MODEL: str = _env_str("PODCAST_DRAFT_MODEL", "gemma4:e4b-nvfp4")
 SHARPEN_MODEL: str = _env_str("PODCAST_SHARPEN_MODEL", "qwen3.6:35B-a3b-nvfp4")
+LLM_CONCURRENCY: int = _env_int("PODCAST_LLM_CONCURRENCY", 4)
+OLLAMA_KEEP_ALIVE: str = _env_str("PODCAST_OLLAMA_KEEP_ALIVE", "30m")
 
 
 # ── Sub-stages share models with their parent role ─────────────────────
@@ -45,11 +65,9 @@ ENRICH_MODEL: str = SHARPEN_MODEL          # per-item categorization
 DRAFT_NUM_CTX: int = 65536
 TERMINOLOGY_NUM_CTX: int = 65536
 SHARPEN_NUM_CTX: int = 8192
-ENRICH_NUM_CTX: int = 4096   # ~700-char window per entry — small ctx is plenty
-
-
-# ── Paid Anthropic API fallback (only used with --draft-backend api) ──
-DRAFT_API_MODEL: str = "claude-haiku-4-5"
+# Kept equal to SHARPEN_NUM_CTX: both steps use the sharpen model, and Ollama
+# reloads a model whenever num_ctx changes between calls.
+ENRICH_NUM_CTX: int = SHARPEN_NUM_CTX
 
 
 def print_config() -> None:
@@ -57,6 +75,8 @@ def print_config() -> None:
     print(f"  PODCAST_OLLAMA_URL    = {OLLAMA_URL}")
     print(f"  PODCAST_DRAFT_MODEL   = {DRAFT_MODEL}        (used by draft + terminology)")
     print(f"  PODCAST_SHARPEN_MODEL = {SHARPEN_MODEL}  (used by sharpen + enrich)")
+    print(f"  PODCAST_LLM_CONCURRENCY   = {LLM_CONCURRENCY}")
+    print(f"  PODCAST_OLLAMA_KEEP_ALIVE = {OLLAMA_KEEP_ALIVE}")
 
 
 if __name__ == "__main__":

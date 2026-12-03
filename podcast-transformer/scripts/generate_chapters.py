@@ -32,20 +32,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import os
 import sys
 import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 from pipeline_config import (
     DRAFT_MODEL as DEFAULT_MODEL,
-    OLLAMA_URL,
+    DRAFT_NUM_CTX,
 )
+import llm_client
 
 
 TRANSCRIPT_BUDGET_CHARS = 100_000  # keep room in the 65k-token Gemma ctx
-NUM_CTX = 65536
+NUM_CTX = DRAFT_NUM_CTX
 NUM_PREDICT = 3000
 MIN_CHAPTERS = 6
 MAX_CHAPTERS = 14
@@ -79,28 +81,10 @@ Rules:
 
 
 def call_ollama_json(model: str, user_prompt: str) -> str:
-    body = json.dumps({
-        "model": model,
-        "stream": False,
-        "format": "json",
-        "options": {
-            "temperature": 0.2,
-            "num_ctx": NUM_CTX,
-            "num_predict": NUM_PREDICT,
-        },
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt},
-        ],
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        OLLAMA_URL,
-        data=body,
-        headers={"content-type": "application/json"},
+    return llm_client.chat_json(
+        model, SYSTEM_PROMPT, user_prompt,
+        num_ctx=NUM_CTX, num_predict=NUM_PREDICT, temperature=0.2, timeout=600,
     )
-    with urllib.request.urlopen(req, timeout=600) as resp:
-        payload = json.loads(resp.read().decode("utf-8"))
-    return payload.get("message", {}).get("content", "")
 
 
 def _parse_json_tolerant(raw: str) -> dict:
@@ -165,20 +149,143 @@ def _normalize_chapters(payload: dict, duration_minutes: int = 0) -> list[dict]:
     return out
 
 
+def _squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def snap_to_turn_starts(chapters: list[dict], turns: list[dict]) -> int:
+    """Replace the model's guessed minute marks with real times.
+
+    The model sees no clock, so `start_min` is an estimate (and often a bad
+    one: it tends to spread chapters evenly). When the publisher's
+    transcript carries a start time per turn (Substack, Omny), the chapter's
+    verbatim `query` phrase locates its opening turn. The time is that
+    turn's start plus the phrase's share of the way through the turn, so two
+    chapters inside one long answer still get different times. Chapters are
+    matched in order, each at or after the previous match. A chapter whose
+    phrase is not found is spaced evenly between its matched neighbours.
+    Returns how many chapters were matched."""
+    timed = [t for t in turns if isinstance(t, dict) and isinstance(t.get("start"), (int, float))]
+    if not timed or not chapters:
+        return 0
+    starts = [int(t["start"]) for t in timed]
+    texts = [_squash(str(t.get("text") or "")) for t in timed]
+    found: list[int | None] = []
+    cursor = 0
+    last = -1
+    for chapter in chapters:
+        needle = _squash(str(chapter.get("query") or ""))
+        when = None
+        if len(needle) >= 12:
+            for position in range(cursor, len(texts)):
+                offset = texts[position].find(needle)
+                if offset < 0:
+                    continue
+                following = starts[position + 1] if position + 1 < len(starts) else starts[position]
+                span = max(0, following - starts[position])
+                candidate = starts[position] + int(span * offset / max(1, len(texts[position])))
+                if candidate > last:
+                    when, cursor, last = candidate, position, candidate
+                break
+        found.append(when)
+    snapped = sum(1 for when in found if when is not None)
+    if not snapped:
+        return 0
+    # Space unmatched chapters between their matched neighbours.
+    index = 0
+    while index < len(found):
+        if found[index] is not None:
+            index += 1
+            continue
+        run_end = index
+        while run_end < len(found) and found[run_end] is None:
+            run_end += 1
+        before = found[index - 1] if index else 0
+        after = found[run_end] if run_end < len(found) else max(starts[-1], before + 60 * (run_end - index + 1))
+        gap = max(1, (after - before) // (run_end - index + 1))
+        for step, slot in enumerate(range(index, run_end), start=0 if not index else 1):
+            found[slot] = before + gap * step
+        index = run_end
+    previous = -1
+    for chapter, when in zip(chapters, found):
+        when = max(int(when), previous + 1)
+        chapter["start"] = when
+        chapter["timestamp"] = _format_timestamp(when)
+        previous = when
+    return snapped
+
+
+def _write_json_atomic(path: Path, data: object) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _apply_chapters(ep: Path, sidecar_path: Path, sidecar: dict, chapters: list[dict]) -> int:
+    if len(chapters) < MIN_CHAPTERS:
+        print(f"generate_chapters: only {len(chapters)} chapters; not applied", file=sys.stderr)
+        return 0
+    turns_path = ep / "source" / "transcript.turns.json"
+    if turns_path.is_file():
+        try:
+            turns = json.loads(turns_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            turns = []
+        snapped = snap_to_turn_starts(chapters, turns if isinstance(turns, list) else [])
+        if snapped:
+            print(f"generate_chapters: {snapped} of {len(chapters)} chapter times taken "
+                  "from the transcript's own timestamps", file=sys.stderr)
+    episode = sidecar.setdefault("episode", {})
+    # Strip the `query` field from the sidecar copy — that field is for the
+    # downstream chapter-anchoring step, not for storage in the schema. Keep
+    # the rich form on disk for debugging.
+    episode["chapters"] = [
+        {k: v for k, v in c.items() if k != "query"}
+        for c in chapters
+    ]
+    sidecar["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
+    _write_json_atomic(sidecar_path, sidecar)
+
+    # Also write the parallel `chapter_queries` array into source/episode.notes.json
+    # — podcast_build's build_chapters() pairs sidecar.episode.chapters[i] with
+    # notes.chapter_queries[i] for substring → turn anchoring. The LLM picked
+    # verbatim phrases from each chapter's opening turn so anchoring is exact.
+    notes_path = ep / "source" / "episode.notes.json"
+    if notes_path.is_file():
+        try:
+            notes = json.loads(notes_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            # Never replace unreadable notes with a stub that only holds queries.
+            print("generate_chapters: notes.json unreadable; chapter_queries not written", file=sys.stderr)
+            notes = None
+        if isinstance(notes, dict):
+            notes["chapter_queries"] = [c.get("query", "") for c in chapters]
+            _write_json_atomic(notes_path, notes)
+
+    print(f"generate_chapters: wrote {len(chapters)} chapters", file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("episode_dir", type=Path)
     p.add_argument("--model", default=DEFAULT_MODEL)
     p.add_argument(
-        "--only-when-empty",
-        action="store_true",
-        default=True,
-        help="(default) skip if the sidecar already has chapters from another source",
-    )
-    p.add_argument(
         "--force",
         action="store_true",
         help="run even if the sidecar already has chapters (overwrites them)",
+    )
+    p.add_argument(
+        "--draft-only",
+        action="store_true",
+        help="make the model call and write working/_generated_chapters.json, "
+             "but do not touch the sidecar or notes (lets the call run next to "
+             "other steps that write those files)",
+    )
+    p.add_argument(
+        "--apply",
+        action="store_true",
+        help="write a previous --draft-only result into the sidecar and notes",
     )
     args = p.parse_args(argv)
 
@@ -205,6 +312,16 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    if args.apply:
+        if not out_path.is_file():
+            print("generate_chapters: no drafted chapters to apply; skipping", file=sys.stderr)
+            return 0
+        chapters = json.loads(out_path.read_text(encoding="utf-8")).get("chapters") or []
+        return _apply_chapters(ep, sidecar_path, sidecar, chapters)
+    if out_path.exists():
+        # A stale draft from an earlier run must never be applied to this one.
+        out_path.unlink()
+
     transcript = transcript_path.read_text(encoding="utf-8")
     if not transcript.strip():
         print("generate_chapters: empty transcript; skipping", file=sys.stderr)
@@ -215,6 +332,12 @@ def main(argv: list[str] | None = None) -> int:
         if len(transcript) <= TRANSCRIPT_BUDGET_CHARS
         else f"\n\n[transcript truncated at {TRANSCRIPT_BUDGET_CHARS:,} chars for chapter generation]"
     )
+    if truncation_note:
+        print(
+            f"generate_chapters: WARNING transcript is {len(transcript):,} chars; only the "
+            f"first {TRANSCRIPT_BUDGET_CHARS:,} are chaptered",
+            file=sys.stderr,
+        )
 
     podcast_title = episode.get("podcast_title", "")
     episode_title = episode.get("title", "")
@@ -242,14 +365,14 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     print(
-        f"Calling Ollama: {args.model} (generate_chapters, ctx={NUM_CTX}, "
+        f"Calling {llm_client.describe(args.model)} (generate_chapters, ctx={NUM_CTX}, "
         f"{len(user_prompt):,} chars)",
         file=sys.stderr,
     )
     try:
         raw = call_ollama_json(args.model, user_prompt)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
-        print(f"generate_chapters: Ollama call failed: {exc}", file=sys.stderr)
+    except (llm_client.LLMError, urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+        print(f"generate_chapters: WARNING model call failed, no chapters generated: {exc}", file=sys.stderr)
         return 0
 
     try:
@@ -273,31 +396,10 @@ def main(argv: list[str] | None = None) -> int:
         encoding="utf-8",
     )
 
-    # Strip the `query` field from the sidecar copy — that field is for the
-    # downstream chapter-anchoring step, not for storage in the schema. Keep
-    # the rich form on disk for debugging.
-    episode["chapters"] = [
-        {k: v for k, v in c.items() if k != "query"}
-        for c in chapters
-    ]
-    sidecar["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S%z")
-    sidecar_path.write_text(json.dumps(sidecar, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    # Also write the parallel `chapter_queries` array into source/episode.notes.json
-    # — podcast_build's build_chapters() pairs sidecar.episode.chapters[i] with
-    # notes.chapter_queries[i] for substring → turn anchoring. The LLM picked
-    # verbatim phrases from each chapter's opening turn so anchoring is exact.
-    notes_path = ep / "source" / "episode.notes.json"
-    if notes_path.is_file():
-        try:
-            notes = json.loads(notes_path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            notes = {}
-        notes["chapter_queries"] = [c.get("query", "") for c in chapters]
-        notes_path.write_text(json.dumps(notes, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-
-    print(f"generate_chapters: wrote {len(chapters)} chapters", file=sys.stderr)
-    return 0
+    if args.draft_only:
+        print(f"generate_chapters: drafted {len(chapters)} chapters (not applied yet)", file=sys.stderr)
+        return 0
+    return _apply_chapters(ep, sidecar_path, sidecar, chapters)
 
 
 if __name__ == "__main__":

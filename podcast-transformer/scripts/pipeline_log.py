@@ -17,7 +17,7 @@ Usage:
     python3 scripts/pipeline_log.py reset <episode_dir>
 
 A "script" step is anything driven by a single CLI invocation, even when
-that CLI internally calls an LLM (e.g. `draft_notes.py` calls Claude). An
+that CLI internally calls an LLM (e.g. `draft_notes.py` calls the draft model). An
 "llm" step is something the main agent loop has to think about / type — a
 correction pass, a hand-edit, a per-entity decision.
 
