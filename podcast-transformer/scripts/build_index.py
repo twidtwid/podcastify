@@ -84,17 +84,19 @@ def render_entries(entries: list[dict[str, Any]]) -> str:
         return '<p class="empty">No episodes published yet. Run <code>podcast_build.py all &lt;episode-dir&gt;</code> to add one.</p>'
     parts = []
     for e in entries:
-        ep_num = f"#{html.escape(e['episode_number'])}" if e['episode_number'] else ""
-        meta_bits = [b for b in [
-            html.escape(e["podcast_title"]),
+        # Build every line from raw values and escape exactly once, at the
+        # point of interpolation below.
+        ep_num = f"#{e['episode_number']}" if e['episode_number'] else ""
+        meta_bits = [str(b) for b in [
+            e["podcast_title"],
             ep_num,
             fmt_date(e["published_at"]),
             fmt_duration(e["duration_seconds"]),
         ] if b]
-        meta_line = " · ".join(meta_bits)
+        meta_line = html.escape(" · ".join(meta_bits))
         byline_parts = [b for b in [
-            ", ".join(html.escape(h) for h in e["hosts"]),
-            ", ".join(html.escape(g) for g in e["guests"][:2]) + ("…" if len(e["guests"]) > 2 else ""),
+            ", ".join(str(h) for h in e["hosts"]),
+            ", ".join(str(g) for g in e["guests"][:2]) + ("…" if len(e["guests"]) > 2 else ""),
         ] if b]
         byline = " with ".join(p for p in byline_parts if p)
         parts.append(f"""
