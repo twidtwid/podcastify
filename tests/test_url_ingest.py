@@ -43,6 +43,8 @@ class UrlIngestManifestTests(unittest.TestCase):
                 "dwarkesh",
                 "ground_truths",
                 "youtube",
+                "omny",
+                "apple_podcasts",
             },
         )
 
@@ -52,6 +54,7 @@ class UrlIngestManifestTests(unittest.TestCase):
             files,
             [
                 "99pi.json",
+                "apple_podcasts.json",
                 "conversations_with_tyler.json",
                 "dwarkesh.json",
                 "foundmyfitness.json",
@@ -59,6 +62,7 @@ class UrlIngestManifestTests(unittest.TestCase):
                 "lenny_substack.json",
                 "nbim.json",
                 "new_yorker.json",
+                "omny.json",
                 "tim_blog.json",
                 "youtube.json",
             ],

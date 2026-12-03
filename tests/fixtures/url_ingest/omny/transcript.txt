@@ -1,0 +1,29 @@
+00:00:02
+Speaker 1: Example Audio Studios.
+
+00:00:04
+Speaker 2: Podcasts. Radio.
+
+00:00:06
+Speaker 3: News.
+
+00:00:09
+Speaker 4: Hey everyone, it's Jo Host. Welcome to Example Show. Today we have Ada Park and Sam Rivera, who built the example device.
+
+00:00:21
+Speaker 4: Ada, why build it at all?
+
+00:00:24
+Speaker 1: Because the phone asks for your eyes, and this does not. We wanted a thing you can ignore until you need it.
+
+00:00:37
+Speaker 2: And we shipped it in ten months, which nobody believed we could do.
+
+00:01:02
+Speaker 4: Sam, what broke first?
+
+00:01:05
+Speaker 2: The hinge. Note: we fixed it in the second run.
+
+00:29:40
+Speaker 3: Example Show is a production of Example Network.

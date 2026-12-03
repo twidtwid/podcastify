@@ -1456,6 +1456,368 @@ def ingest_article_youtube_captions(
     )
 
 
+# ── Omny Studio (omny.fm) ──────────────────────────────────────────────
+# Omny hosts shows for many networks (Bloomberg, iHeart, ...) and publishes a
+# free machine transcript per clip. The episode page embeds the clip record
+# in `__NEXT_DATA__`; the same record is public JSON at
+# `api.omny.fm/orgs/<org>/clips/<clip>`, which is how an Apple Podcasts URL
+# (whose audio enclosure carries the org and clip ids) reaches it.
+
+OMNY_API_ROOT = "https://api.omny.fm"
+_UUID = r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
+# traffic.omny.fm/d/clips/<org>/<program>/<clip>/audio.mp3, often wrapped in
+# one or more tracking redirects (podtrac, swap.fm, ...).
+OMNY_ENCLOSURE_RE = re.compile(
+    rf"(?:traffic\.omny\.fm|omnycontent\.com)/d/clips/({_UUID})/({_UUID})/({_UUID})/",
+    re.IGNORECASE,
+)
+_OMNY_TS_RE = re.compile(r"^(\d{1,2}):(\d{2}):(\d{2})$")
+_OMNY_TURN_RE = re.compile(r"^([^:\n]{1,60}):\s?(.*)$", re.DOTALL)
+# Network idents ("Bloomberg Audio Studios." / "Podcasts. Radio." / "News.")
+# open many shows as a run of very short turns before anyone speaks.
+_STINGER_MAX_WORDS = 4
+_STINGER_MAX_TURNS = 6
+_STINGER_MAX_SECONDS = 20
+
+
+def _next_data(html_text: str) -> dict[str, Any]:
+    match = re.search(
+        r'<script[^>]*id=["\']?__NEXT_DATA__["\']?[^>]*>(.*?)</script>',
+        html_text,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if not match:
+        return {}
+    try:
+        data = json.loads(match.group(1))
+    except json.JSONDecodeError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def find_omny_clip(html_text: str, url: str) -> dict[str, Any]:
+    """Return the clip record embedded in an omny.fm episode page."""
+    page_props = (_next_data(html_text).get("props") or {}).get("pageProps") or {}
+    clip = page_props.get("clip")
+    if isinstance(clip, dict) and clip.get("Id"):
+        return clip
+    # Older pages: fall back to the transcript URL, which carries both ids.
+    match = re.search(
+        rf"api\.omny\.fm/orgs/({_UUID})/clips/({_UUID})/transcript", html_text
+    )
+    if match:
+        return {
+            "Id": match.group(2),
+            "OrganizationId": match.group(1),
+            "TranscriptUrl": f"{OMNY_API_ROOT}/orgs/{match.group(1)}/clips/{match.group(2)}/transcript",
+            "HasPublishedTranscript": True,
+        }
+    raise UrlIngestError(
+        f"No Omny episode data found at {url}. Expected an episode page like "
+        "https://omny.fm/shows/<show>/<episode>."
+    )
+
+
+def omny_text_to_turns(text: str) -> list[dict[str, Any]]:
+    """Parse Omny's `?format=TextWithTimestamps` transcript.
+
+    The format is blank-line-separated blocks: a `HH:MM:SS` line, then
+    `Speaker N: text`. Consecutive blocks from one speaker merge into one
+    turn, as the Substack path does.
+    """
+    turns: list[dict[str, Any]] = []
+    start: int | None = None
+    for block in re.split(r"\n\s*\n", text.replace("\r\n", "\n")):
+        lines = [line.strip() for line in block.strip().split("\n") if line.strip()]
+        if not lines:
+            continue
+        ts_match = _OMNY_TS_RE.match(lines[0])
+        if ts_match:
+            hours, minutes, seconds = (int(part) for part in ts_match.groups())
+            start = hours * 3600 + minutes * 60 + seconds
+            lines = lines[1:]
+        if not lines:
+            continue
+        body = " ".join(lines)
+        turn_match = _OMNY_TURN_RE.match(body)
+        if turn_match and _is_omny_speaker_label(turn_match.group(1)):
+            speaker = clean_text(turn_match.group(1))
+            spoken = clean_text(turn_match.group(2))
+        elif turns:
+            speaker, spoken = turns[-1]["speaker"], clean_text(body)
+        else:
+            speaker, spoken = "Speaker", clean_text(body)
+        if not spoken:
+            continue
+        if turns and turns[-1]["speaker"] == speaker:
+            turns[-1]["text"] = f"{turns[-1]['text']} {spoken}".strip()
+        else:
+            turn: dict[str, Any] = {"speaker": speaker, "text": spoken}
+            if start is not None:
+                turn["start"] = start
+            turns.append(turn)
+    if not turns:
+        raise UrlIngestError("Omny transcript contained no speaker turns")
+    for turn in turns:
+        turn["word_count"] = _word_count(turn["text"])
+    return turns
+
+
+def _is_omny_speaker_label(label: str) -> bool:
+    label = label.strip()
+    if re.match(r"^speaker\s*\d+$", label, re.IGNORECASE):
+        return True
+    # A named speaker: 1-4 capitalised words, no sentence punctuation.
+    return bool(re.match(r"^[A-Z][\w.'-]*(?: [A-Z][\w.'-]*){0,3}$", label))
+
+
+def drop_leading_stingers(turns: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Drop the network ident that opens many shows.
+
+    Only a run of very short turns at the very start, inside the first few
+    seconds and followed by real speech, is removed. Returns the kept turns
+    and how many were dropped, so the caller can record it as a warning.
+    """
+    count = 0
+    for turn in turns[:_STINGER_MAX_TURNS]:
+        if _word_count(turn.get("text", "")) > _STINGER_MAX_WORDS:
+            break
+        if int(turn.get("start") or 0) > _STINGER_MAX_SECONDS:
+            break
+        count += 1
+    if count < 2 or count >= len(turns):
+        return turns, 0
+    return turns[count:], count
+
+
+def _iso_duration_seconds(value: str) -> int:
+    match = re.match(r"^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$", (value or "").strip())
+    if not match or not any(match.groups()):
+        return 0
+    hours, minutes, seconds = match.groups()
+    return int(hours or 0) * 3600 + int(minutes or 0) * 60 + int(float(seconds or 0))
+
+
+def _bundle_from_omny_clip(
+    clip: dict[str, Any],
+    provider: dict[str, Any],
+    out_root: Path,
+    *,
+    input_url: str,
+    slug: str | None,
+    fetcher: Callable[[str], tuple[int, str, bytes]],
+    podcast_title: str = "",
+) -> Path:
+    title = clean_text(str(clip.get("Title") or ""))
+    canonical_url = str(clip.get("PublishedUrl") or "") or input_url
+    transcript_url = str(clip.get("TranscriptUrl") or "")
+    if not transcript_url or clip.get("HasPublishedTranscript") is False:
+        raise UrlIngestError(
+            f"Omny has no published transcript for this episode ({canonical_url}). "
+            "Supply a transcript file, or use a YouTube URL for the episode."
+        )
+    final_slug = slug or slugify(title or str(clip.get("Slug") or "") or provider["id"])
+    episode_dir = out_root / final_slug
+    separator = "&" if "?" in transcript_url else "?"
+    transcript_fetch_url = f"{transcript_url}{separator}format=TextWithTimestamps"
+    transcript_path = fetch_once(
+        transcript_fetch_url, episode_dir, "omny-transcript.txt", fetcher=fetcher
+    )
+    turns = omny_text_to_turns(transcript_path.read_text(encoding="utf-8"))
+    turns, dropped = drop_leading_stingers(turns)
+
+    program = clip.get("Program") if isinstance(clip.get("Program"), dict) else {}
+    metadata: dict[str, Any] = {}
+    published = normalize_page_date(str(clip.get("PublishedUtc") or ""))
+    if published:
+        metadata["date"] = published
+    try:
+        duration_seconds = int(float(clip.get("DurationSeconds") or 0))
+    except (TypeError, ValueError):
+        duration_seconds = 0
+    if duration_seconds:
+        metadata["duration_seconds"] = str(duration_seconds)
+    show = podcast_title or clean_text(str(program.get("Name") or "")) or provider.get("podcast_title", "")
+    if show:
+        metadata["podcast_title"] = show
+    if provider.get("host"):
+        metadata["host"] = provider["host"]
+
+    links: list[dict[str, str]] = []
+    description_html = str(clip.get("DescriptionHtml") or "")
+    if description_html:
+        links = useful_links(extract_links(description_html, canonical_url))
+    chapters = [
+        {"time": str(chapter.get("Position") or chapter.get("Offset") or "").split(".")[0],
+         "title": clean_text(str(chapter.get("Name") or chapter.get("Title") or ""))}
+        for chapter in (clip.get("Chapters") or [])
+        if isinstance(chapter, dict) and (chapter.get("Name") or chapter.get("Title"))
+    ]
+    warnings: list[str] = []
+    if clip.get("IsTranscriptAutoGenerated"):
+        warnings.append("Transcript is machine-generated by the publisher; speaker labels are diarization guesses.")
+    if dropped:
+        warnings.append(f"Dropped {dropped} opening network-ident turn(s).")
+
+    bundle = SourceBundle(
+        provider_id=provider["id"],
+        input_url=input_url,
+        canonical_url=canonical_url,
+        slug=final_slug,
+        title=title,
+        transcript_text="\n".join(f"{turn['speaker']}: {turn['text']}" for turn in turns) + "\n",
+        transcript_turns=turns,
+        transcript_source_url=transcript_url,
+        metadata=metadata,
+        chapters=chapters,
+        links=links,
+        warnings=warnings,
+    )
+    return write_bundle(bundle, out_root)
+
+
+def ingest_omny(
+    url: str,
+    provider: dict[str, Any],
+    out_root: Path,
+    *,
+    slug: str | None,
+    fetcher: Callable[[str], tuple[int, str, bytes]],
+) -> Path:
+    temp_slug = slug or slugify(urllib.parse.urlparse(url).path.strip("/").split("/")[-1] or provider["id"])
+    page_path = fetch_once(url, out_root / temp_slug, "page.html", fetcher=fetcher)
+    clip = find_omny_clip(page_path.read_text(encoding="utf-8"), url)
+    if not clip.get("Title"):
+        # The fallback record only has ids; the public clip API has the rest.
+        clip = _fetch_omny_clip(
+            str(clip["OrganizationId"]), str(clip["Id"]), out_root / temp_slug, fetcher=fetcher
+        )
+    return _bundle_from_omny_clip(
+        clip, provider, out_root, input_url=url, slug=slug or temp_slug, fetcher=fetcher
+    )
+
+
+def _fetch_omny_clip(
+    org_id: str,
+    clip_id: str,
+    episode_dir: Path,
+    *,
+    fetcher: Callable[[str], tuple[int, str, bytes]],
+) -> dict[str, Any]:
+    clip_path = fetch_once(
+        f"{OMNY_API_ROOT}/orgs/{org_id}/clips/{clip_id}", episode_dir, "omny-clip.json", fetcher=fetcher
+    )
+    try:
+        clip = json.loads(clip_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise UrlIngestError(f"Omny clip record was not JSON: {exc}") from exc
+    if not isinstance(clip, dict) or not clip.get("Id"):
+        raise UrlIngestError("Omny clip record is missing its id")
+    return clip
+
+
+# ── Apple Podcasts (podcasts.apple.com) ────────────────────────────────
+# Apple hosts no transcript we can read, so an Apple URL is only a pointer.
+# The episode page carries the title, show, date and the audio enclosure;
+# the enclosure's host says who really publishes the episode. When that
+# publisher has a provider here (Omny today), ingest routes to it.
+
+def apple_episode_metadata(html_text: str) -> dict[str, str]:
+    """Title, show, date, duration and audio enclosure of an Apple Podcasts
+    episode page. Missing fields come back as empty strings."""
+    meta = {"title": "", "show": "", "date": "", "duration_seconds": "", "stream_url": ""}
+    ld_match = re.search(
+        r'<script[^>]*id=["\']?schema:episode["\']?[^>]*>(.*?)</script>',
+        html_text,
+        re.DOTALL | re.IGNORECASE,
+    )
+    if ld_match:
+        try:
+            ld = json.loads(ld_match.group(1))
+        except json.JSONDecodeError:
+            ld = {}
+        if isinstance(ld, dict):
+            meta["title"] = clean_text(str(ld.get("name") or ""))
+            meta["date"] = normalize_page_date(str(ld.get("datePublished") or ""))
+            duration = _iso_duration_seconds(str(ld.get("duration") or ""))
+            if duration:
+                meta["duration_seconds"] = str(duration)
+            series = ld.get("partOfSeries")
+            if isinstance(series, dict):
+                meta["show"] = clean_text(str(series.get("name") or ""))
+    if not meta["title"]:
+        meta["title"] = strip_title_boilerplate(extract_title(html_text), {"title_strip_suffix": [" - Apple Podcasts"]})
+    for raw in re.findall(r'"streamUrl"\s*:\s*"((?:[^"\\]|\\.)*)"', html_text):
+        try:
+            stream = json.loads(f'"{raw}"')
+        except json.JSONDecodeError:
+            continue
+        # Skip Apple's own HLS proxy; the publisher's enclosure names the host.
+        if stream and "itunes.apple.com" not in stream:
+            meta["stream_url"] = stream
+            break
+    return meta
+
+
+def _enclosure_publisher(stream_url: str) -> str:
+    """Hostname of the real audio host inside a chain of tracking redirects
+    (`podtrac.com/pts/redirect.mp3/tracking.swap.fm/track/x/traffic.omny.fm/...`)."""
+    hosts = re.findall(r"(?:^|/)((?:[a-z0-9-]+\.)+[a-z]{2,})(?=/)", stream_url.lower().split("?")[0])
+    return hosts[-1] if hosts else ""
+
+
+def ingest_apple_podcasts(
+    url: str,
+    provider: dict[str, Any],
+    out_root: Path,
+    *,
+    slug: str | None,
+    fetcher: Callable[[str], tuple[int, str, bytes]],
+) -> Path:
+    if "i=" not in urllib.parse.urlparse(url).query:
+        raise UrlIngestError(
+            "That Apple Podcasts URL is a show page, not an episode. "
+            "Open the episode and copy its link (it ends in ?i=<number>)."
+        )
+    # Apple's page is only a pointer, and the final slug is not known until
+    # the publisher's record is read. Fetch into a scratch dir, then keep the
+    # raw fetches beside the episode they led to.
+    with tempfile.TemporaryDirectory(prefix="apple-podcasts-") as scratch:
+        scratch_dir = Path(scratch)
+        page_path = fetch_once(url, scratch_dir, "apple-page.html", fetcher=fetcher)
+        meta = apple_episode_metadata(page_path.read_text(encoding="utf-8"))
+        stream_url = meta["stream_url"]
+        omny_match = OMNY_ENCLOSURE_RE.search(stream_url)
+        if omny_match:
+            org_id, _program_id, clip_id = omny_match.groups()
+            clip = _fetch_omny_clip(org_id, clip_id, scratch_dir, fetcher=fetcher)
+            omny_provider = next(
+                (p for p in load_manifest()["providers"] if p.get("kind") == "omny"),
+                {"id": "omny"},
+            )
+            episode_dir = _bundle_from_omny_clip(
+                clip,
+                omny_provider,
+                out_root,
+                input_url=url,
+                slug=slug or slugify(str(clip.get("Title") or meta["title"]) or f"apple-{clip_id}"),
+                fetcher=fetcher,
+                podcast_title=meta["show"],
+            )
+            fetch_dir = episode_dir / "working" / "fetches"
+            fetch_dir.mkdir(parents=True, exist_ok=True)
+            for fetched in (scratch_dir / "working" / "fetches").iterdir():
+                shutil.copy2(fetched, fetch_dir / fetched.name)
+            return episode_dir
+    publisher = _enclosure_publisher(stream_url) or "an unknown host"
+    title = f' "{meta["title"]}"' if meta["title"] else ""
+    raise UrlIngestError(
+        f"Apple Podcasts episode{title} is hosted on {publisher}, which has no transcript "
+        "provider here (Apple pages route only to Omny today). Use the publisher's own "
+        "episode URL, a YouTube URL for the episode, or a transcript file."
+    )
+
+
 def ingest_url(
     url: str,
     out_root: Path = DEFAULT_OUT_ROOT,
@@ -1506,6 +1868,10 @@ def ingest_url(
             slug=slug,
             fetcher=fetcher,
         )
+    if kind == "omny":
+        return ingest_omny(url, provider, out_root, slug=slug, fetcher=fetcher)
+    if kind == "apple_podcasts":
+        return ingest_apple_podcasts(url, provider, out_root, slug=slug, fetcher=fetcher)
     raise UrlIngestError(f"Provider kind not implemented yet: {kind}")
 
 
