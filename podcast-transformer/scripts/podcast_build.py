@@ -401,6 +401,7 @@ def build_package(episode_dir: Path) -> dict[str, Any]:
         "claims": notes.get("claims") or [],
         "links": source_links(sidecar, notes),
         "terms": terms,
+        "link_resolution": sidecar.get("verification", {}).get("link_resolution"),
         "chapters": chapters,
         "keywords": keywords,
         "turns": turns,
@@ -651,6 +652,40 @@ REQUIRED_HTML_PRIMITIVES = {
 }
 
 
+LINKED_CATEGORIES = ("person", "company", "organization", "product", "book")
+MIN_LINK_COVERAGE = 0.75
+
+
+def link_coverage_findings(
+    terms: list[dict[str, Any]], link_resolution: dict[str, Any] | None, warnings: list[str]
+) -> list[str]:
+    """People, companies, products and books in the inspector should link
+    somewhere. A briefing where most of them are plain text means the
+    resolver failed (no EXA_API_KEY, or a broken lookup) — fail the build
+    instead of shipping it. Each unlinked name is listed as a warning."""
+    linkable = [t for t in terms if (t.get("category") or "") in LINKED_CATEGORIES]
+    if not linkable:
+        return []
+    unlinked = [t.get("term", "?") for t in linkable if not (t.get("url") or "").strip()]
+    if unlinked:
+        warnings.append(f"unlinked entities ({len(unlinked)}): {', '.join(unlinked)}")
+    coverage = 1 - len(unlinked) / len(linkable)
+    if not link_resolution:
+        return []  # a hand-built or fixture package that never ran the resolver
+    if link_resolution.get("backend") != "exa":
+        return [
+            "entity links came from the Wikipedia exact-title fallback only; "
+            "set EXA_API_KEY and re-run resolve_terminology_urls.py --refresh"
+        ]
+    if coverage < MIN_LINK_COVERAGE:
+        return [
+            f"entity link coverage {coverage:.0%} is below {MIN_LINK_COVERAGE:.0%} "
+            f"({len(linkable) - len(unlinked)} of {len(linkable)} linked); "
+            "run resolve_terminology_urls.py with EXA_API_KEY set"
+        ]
+    return []
+
+
 def validate_artifacts(episode_dir: Path) -> int:
     final_dir = episode_dir / "final"
     failures: list[str] = []  # hard errors that break the build
@@ -683,6 +718,7 @@ def validate_artifacts(episode_dir: Path) -> int:
                 )
             else:
                 seen[tid] = i
+        failures.extend(link_coverage_findings(package.get("terms", []), package.get("link_resolution"), warnings))
     for name in ["annotated-transcript.html", "podcast-at-a-glance.html", "transcript.verified.md", "metadata.sidecar.json"]:
         if not (final_dir / name).exists():
             failures.append(f"missing final/{name}")

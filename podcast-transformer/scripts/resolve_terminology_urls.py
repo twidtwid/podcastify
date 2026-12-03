@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -101,14 +102,186 @@ def lookup_wikipedia(term: str) -> str:
     return desktop.get("page", "") or ""
 
 
+EXA_SEARCH = "https://api.exa.ai/search"
+EXA_TIMEOUT_SECONDS = 20.0
+EXA_WORKERS = 8
+EXA_ATTEMPTS = 3
+EXA_RESOLVABLE = RESOLVABLE_CATEGORIES | {"product"}
+NAME_TOKEN_RATIO = 0.84
+PROFILE_HOSTS = {"x.com", "twitter.com"}
+RESOLVER_SOURCES = {"exa", "wikipedia"}
+
+
+def _tokens(text: str) -> list[str]:
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    ascii_text = "".join(c for c in decomposed if not unicodedata.combining(c))
+    return [t for t in re.split(r"[^a-z0-9]+", ascii_text.lower()) if t]
+
+
+def _name_match(term: str, text: str) -> bool:
+    """Every token of `term` appears in `text`, allowing a near-miss spelling
+    ("Alexander" vs "Alexandr") for tokens of 5+ letters. Short tokens must
+    match exactly so "Meta" never matches "metal"."""
+    from difflib import SequenceMatcher
+    have = _tokens(text)
+    if not have:
+        return False
+    for want in _tokens(term):
+        if want in have:
+            continue
+        if len(want) >= 5 and any(
+            SequenceMatcher(None, want, h).ratio() >= NAME_TOKEN_RATIO for h in have if len(h) >= 4
+        ):
+            continue
+        return False
+    return True
+
+
+def _host(url: str) -> str:
+    host = urllib.parse.urlparse(url).netloc.lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def _path_parts(url: str) -> list[str]:
+    return [p for p in urllib.parse.urlparse(url).path.split("/") if p]
+
+
+def score_result(term: str, category: str, result: dict) -> int:
+    """Rank one Exa hit as an entity link for `term`. 0 means reject.
+
+    Encyclopedia and profile pages beat official pages; official pages beat
+    pages that only mention the entity. News articles that merely name the
+    entity are rejected: they are coverage, not the entity."""
+    url = (result.get("url") or "").strip()
+    title = result.get("title") or ""
+    if not url.startswith(("http://", "https://")):
+        return 0
+    host = _host(url)
+    parts = _path_parts(url)
+    slug_text = " ".join(parts)
+    if host.endswith("wikipedia.org"):
+        page = urllib.parse.unquote(parts[-1]).replace("_", " ") if parts else ""
+        return 100 if _name_match(term, _PAREN_SUFFIX_RE.sub("", page)) else 0
+    if category == "person":
+        if host in PROFILE_HOSTS and len(parts) == 1 and _name_match(term, title):
+            return 90
+        if host.endswith("linkedin.com") and parts[:1] == ["in"] and _name_match(term, title):
+            return 80
+    term_compact = _normalize(term)
+    host_root = host.split(".")[-2] if host.count(".") >= 1 else host
+    if term_compact and term_compact == _normalize(host_root) and len(parts) <= 1:
+        return 85  # the entity's own home page (meta.com for Meta)
+    last = _tokens(urllib.parse.unquote(parts[-1])) if parts else []
+    if last and _name_match(term, " ".join(last)) and len(last) <= len(_tokens(term)) + 2 and _name_match(term, title):
+        # A page about the entity: the last path segment is the entity's
+        # name, not a headline that merely contains it (a leadership bio
+        # /alexandr-wang/ passes; /power-on-podcast-meta-s-andrew-... fails).
+        return 60
+    return 0
+
+
+def _exa_post(api_key: str, body: dict) -> list[dict]:
+    req = urllib.request.Request(
+        EXA_SEARCH,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"x-api-key": api_key, "content-type": "application/json", "User-Agent": USER_AGENT},
+        method="POST",
+    )
+    for attempt in range(EXA_ATTEMPTS):
+        try:
+            with urllib.request.urlopen(req, timeout=EXA_TIMEOUT_SECONDS) as resp:
+                return json.loads(resp.read().decode("utf-8")).get("results") or []
+        except urllib.error.HTTPError as exc:
+            reason = f"HTTP {exc.code}"
+            if exc.code not in (429, 500, 502, 503, 504):
+                break
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            reason = type(exc).__name__
+        time.sleep(1.5 * (attempt + 1))
+    print(f"  exa lookup failed ({reason}): {body.get('query', '')[:60]!r}", file=sys.stderr)
+    return []
+
+
+def lookup_exa(term: str, category: str, context: str, api_key: str) -> dict:
+    """Return {"url", "x_url", "summary"} for one entity; empty strings on miss."""
+    kind = {"person": "person", "product": "product", "book": "book", "podcast": "podcast"}.get(category, "company or organization")
+    body = {
+        "query": f"Wikipedia article or official page for {term}, the {kind} (context: {context})",
+        "type": "auto",
+        "numResults": 10,
+    }
+    if category == "person":
+        body["contents"] = {"summary": {"query": f"In one sentence: who is {term}, and what is their current role?"}}
+    results = _exa_post(api_key, body)
+    best, best_score, summary = "", 0, ""
+    for rank, r in enumerate(results):
+        sc = score_result(term, category, r)
+        if sc > best_score:
+            best, best_score = r.get("url", ""), sc
+            summary = (r.get("summary") or "").strip()
+    out = {"url": best, "x_url": best if _host(best) in PROFILE_HOSTS else "", "summary": summary if category == "person" and best_score >= 60 else ""}
+    return out
+
+
+WIKIDATA_ENTITY = "https://www.wikidata.org/wiki/Special:EntityData/{}.json"
+X_USERNAME_PROPERTY = "P2002"
+
+
+def _get_json(url: str) -> dict:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return {}
+
+
+def x_profile_from_wikipedia(wiki_url: str) -> str:
+    """Return https://x.com/<handle> from Wikidata's X username (P2002) for
+    the entity behind a Wikipedia page, or "".
+
+    Web search can't be trusted for handles (one name returns several
+    unrelated accounts), so only the encyclopedia's own record counts."""
+    if "wikipedia.org/wiki/" not in wiki_url:
+        return ""
+    title = wiki_url.rsplit("/wiki/", 1)[-1]
+    qid = _get_json(WIKIPEDIA_SUMMARY + title).get("wikibase_item", "")
+    if not re.fullmatch(r"Q\d+", qid or ""):
+        return ""
+    entity = (_get_json(WIKIDATA_ENTITY.format(qid)).get("entities") or {}).get(qid) or {}
+    for claim in (entity.get("claims") or {}).get(X_USERNAME_PROPERTY, []):
+        if claim.get("rank") == "deprecated":
+            continue
+        handle = ((claim.get("mainsnak") or {}).get("datavalue") or {}).get("value", "")
+        if re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle or ""):
+            return f"https://x.com/{handle}"
+    return ""
+
+
+def _first_sentence(text: str) -> str:
+    text = re.sub(r"^summary:\s*", "", text.strip(), flags=re.I)
+    m = re.match(r"(.+?[.!?])(\s|$)", text)
+    return (m.group(1) if m else text)[:280]
+
+
+def _needs_resolution(entry: dict, refresh: bool) -> bool:
+    if not (entry.get("url") or "").strip():
+        return True
+    if not refresh:
+        return False
+    # Re-resolve links this script wrote before (marked, or the bare
+    # Wikipedia exact-title guesses older runs left unmarked). Show-notes
+    # URLs from the publisher are never touched.
+    return entry.get("url_source") in RESOLVER_SOURCES or "wikipedia.org/wiki/" in entry.get("url", "")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("episode_dir", type=Path)
-    p.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="report what would change without writing the sidecar",
-    )
+    p.add_argument("--dry-run", action="store_true",
+                   help="report what would change without writing the sidecar")
+    p.add_argument("--refresh", action="store_true",
+                   help="re-resolve links an earlier run of this script wrote")
     args = p.parse_args(argv)
 
     sidecar_path = args.episode_dir / "final" / "metadata.sidecar.json"
@@ -118,39 +291,96 @@ def main(argv: list[str] | None = None) -> int:
 
     sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
     terminology = sidecar.get("verification", {}).get("terminology", []) or []
+    api_key = (os.environ.get("EXA_API_KEY") or "").strip()
+    categories = EXA_RESOLVABLE if api_key else RESOLVABLE_CATEGORIES
 
     candidates = [
         t for t in terminology
-        if (t.get("category") or "") in RESOLVABLE_CATEGORIES and not (t.get("url") or "").strip()
+        if (t.get("category") or "") in categories and _needs_resolution(t, args.refresh)
     ]
+    backend = "exa" if api_key else "wikipedia"
     if not candidates:
         print("resolve_terminology_urls: nothing to do (all resolvable entries already have URLs)")
+        if not args.dry_run:
+            _record_backend(sidecar, sidecar_path, backend)
         return 0
 
     resolved = 0
-    for idx, entry in enumerate(candidates):
-        term = (entry.get("term") or entry.get("name") or "").strip()
-        if not term:
-            continue
-        if idx > 0:
-            time.sleep(INTER_REQUEST_DELAY_SECONDS)
-        url = lookup_wikipedia(term)
-        if not url:
-            continue
-        entry["url"] = url
-        resolved += 1
-        print(f"  [{resolved}/{len(candidates)}] {term!r} -> {url}")
+    if api_key:
+        ep = sidecar.get("episode", {}) or {}
+        context = f'{ep.get("title", "")}, {ep.get("podcast_title", "")}'
+        speakers = set(ep.get("hosts") or []) | set(ep.get("guests") or [])
+        from concurrent.futures import ThreadPoolExecutor
+        def work(entry: dict) -> tuple[dict, dict]:
+            term = (entry.get("term") or entry.get("name") or "").strip()
+            if not term:
+                return entry, {}
+            hit = lookup_exa(term, entry.get("category", ""), context, api_key)
+            # People: an exact-title Wikipedia page beats a profile page.
+            # (Exact-title is only trusted for people: for companies it maps
+            # "Apple" to the fruit.)
+            if entry.get("category") == "person" and "wikipedia.org" not in hit.get("url", ""):
+                wiki = lookup_wikipedia(term)
+                if wiki:
+                    hit["url"] = wiki
+            if entry.get("category") == "person":
+                hit["x_url"] = x_profile_from_wikipedia(hit.get("url", "")) or hit.get("x_url", "")
+            return entry, hit
+        with ThreadPoolExecutor(max_workers=EXA_WORKERS) as pool:
+            for entry, hit in pool.map(work, candidates):
+                if not hit.get("url") and not hit.get("x_url"):
+                    continue  # a miss keeps whatever link the entry had
+                url = hit.get("url") or hit.get("x_url")
+                entry["url"] = url
+                entry["url_source"] = "exa"
+                if hit.get("x_url") and hit["x_url"] != url:
+                    entry["x_url"] = hit["x_url"]
+                if hit.get("summary"):
+                    entry["notes"] = _first_sentence(hit["summary"])
+                    entry["notes_source"] = "exa"
+                # Correct a transcript misspelling from the encyclopedia title
+                # (Alexander Wang -> Alexandr Wang), but never rename a speaker:
+                # the host/guest cards look terms up by their exact name.
+                if "wikipedia.org/wiki/" in url and entry.get("term") not in speakers:
+                    page = urllib.parse.unquote(url.rsplit("/", 1)[-1]).replace("_", " ")
+                    page = _PAREN_SUFFIX_RE.sub("", page).strip()
+                    if entry.get("category") == "person" and page and page != entry.get("term"):
+                        entry.setdefault("aliases", []).append(entry["term"])
+                        entry["term"] = page
+                resolved += 1
+                print(f"  {entry['term']!r} -> {url}" + (f" + {hit['x_url']}" if hit.get("x_url") and hit["x_url"] != url else ""))
+    else:
+        print("resolve_terminology_urls: EXA_API_KEY not set; Wikipedia exact-title fallback only", file=sys.stderr)
+        for idx, entry in enumerate(candidates):
+            term = (entry.get("term") or entry.get("name") or "").strip()
+            if not term:
+                continue
+            if idx > 0:
+                time.sleep(INTER_REQUEST_DELAY_SECONDS)
+            url = lookup_wikipedia(term)
+            if not url:
+                continue
+            entry["url"] = url
+            entry["url_source"] = "wikipedia"
+            resolved += 1
+            print(f"  [{resolved}/{len(candidates)}] {term!r} -> {url}")
 
     print(f"resolve_terminology_urls: matched {resolved} of {len(candidates)} candidates")
 
-    if args.dry_run or resolved == 0:
-        return 0
-
-    sidecar_path.write_text(
-        json.dumps(sidecar, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+    if not args.dry_run:
+        _record_backend(sidecar, sidecar_path, backend)
     return 0
+
+
+def _record_backend(sidecar: dict, sidecar_path: Path, backend: str) -> None:
+    """Write the sidecar, noting which resolver ran. The build's link gate
+    fails a briefing whose links came from the Wikipedia exact-title
+    fallback alone: that path misses most people and links "Apple" to the
+    fruit."""
+    sidecar.setdefault("verification", {})["link_resolution"] = {"backend": backend}
+    tmp = sidecar_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(sidecar, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(sidecar_path)
 
 
 if __name__ == "__main__":

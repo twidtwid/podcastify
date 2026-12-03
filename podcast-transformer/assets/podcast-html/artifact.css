@@ -675,6 +675,17 @@ a.name:hover { color: var(--accent); }
   vertical-align: 0.05em;
 }
 a.name:hover .ext { color: var(--accent); }
+.x-handle {
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  font-weight: 500;
+  margin-left: 0.4rem;
+  color: var(--muted);
+  border-bottom: none;
+  white-space: nowrap;
+}
+.x-handle:visited { color: var(--muted); }
+.x-handle:hover { color: var(--accent); }
 .entity .note {
   font-family: var(--font-serif);
   font-size: 0.88rem;

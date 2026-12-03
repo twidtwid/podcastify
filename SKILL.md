@@ -109,7 +109,7 @@ Every successful run must satisfy:
 
 ## Pipeline
 
-`extract_one.py` runs these steps as instrumented subprocess calls. Don't reimplement any of them in-loop. After step 5 the work splits into three chains that run side by side, because they write different files: notes (6-8), terminology (9-11, then Wikipedia lookups) and a chapter draft (only when the publisher gave no chapter list). `--sequential` runs them one after another.
+`extract_one.py` runs these steps as instrumented subprocess calls. Don't reimplement any of them in-loop. After step 5 the work splits into three chains that run side by side, because they write different files: notes (6-8), terminology (9-11, then entity link lookups) and a chapter draft (only when the publisher gave no chapter list). `--sequential` runs them one after another.
 
 | # | Step                              | Kind   | What it does                                                          |
 |--:|-----------------------------------|--------|-----------------------------------------------------------------------|
@@ -124,7 +124,7 @@ Every successful run must satisfy:
 |  8 | `sharpen_notes.py`                | LLM    | Per-item topic + takeaway rewrite, calls run concurrently. Each call sees one item only so it can't drift off-subject. |
 |  9 | `anchor_chapters_proportional.py` | code   | `chapter_queries` via within-turn proportional offsets (no dup-collisions). |
 | 10 | `populate_terminology.py`         | LLM    | Enumerate ~25-35 entities (people / orgs / books / concepts).         |
-| 11 | `merge_terminology_urls.py`, `enrich_terminology.py`, `resolve_terminology_urls.py` | code + LLM | Attach show-notes URLs, describe bare entries, look up Wikipedia links. |
+| 11 | `merge_terminology_urls.py`, `enrich_terminology.py`, `resolve_terminology_urls.py` | code + LLM | Attach show-notes URLs, describe bare entries, then resolve entity links: Exa search scored for Wikipedia, official and profile pages (news headlines rejected), X handles from Wikidata only, one-line bios for people. Without `EXA_API_KEY` it falls back to Wikipedia exact-title, and the build fails: that path misses most people. |
 | 12 | `generate_chapters.py`            | LLM    | Only when the publisher gave no chapters: 8-12 boundaries. Times come from the transcript's own timestamps when it has them. |
 | 13 | `podcast_build.py all`            | code   | Merge generated uncertainty spans, render both HTML files, regenerate library index, run all validators. |
 
@@ -240,6 +240,7 @@ Defaults work out of the box. Every knob is an environment variable.
 | `PODCAST_OLLAMA_KEEP_ALIVE` | `30m`                    | How long Ollama keeps a model loaded after a call. |
 | `PODCAST_SEQUENTIAL`     | unset                       | `1` = run the three chains one after another (same as `--sequential`). |
 | `PODCAST_OUTPUT_ROOT`    | `<skill dir>/podcast-output` | Where episode packages and the library index go.  |
+| `EXA_API_KEY`            | unset                       | Required for entity links (people, companies, products, books). The build fails below 75% link coverage. Never write it into a file in this repo. |
 | `OPENROUTER_API_KEY`     | unset                       | Read only when a model name starts with `openrouter:`. Never write it into a file in this repo. |
 
 Dump the active config any time:

@@ -25,7 +25,7 @@ Pipeline (each step is timed in working/_pipeline_metrics.jsonl):
    notes        draft_notes → promote_notes → sharpen_notes (per-item calls,
                 run concurrently) → anchor_chapters → splice_chapter_queries
    terminology  populate_terminology → merge_terminology_urls →
-                enrich_terminology → resolve_terminology_urls (Wikipedia)
+                enrich_terminology → resolve_terminology_urls (Exa + Wikidata)
    chapters     generate_chapters --draft-only (only when the publisher
                 gave no chapter list)
 
@@ -776,7 +776,7 @@ def main(argv: list[str] | None = None) -> int:
         step("resolve_terminology_urls", "script", episode_dir, lambda: run(
             [sys.executable, str(SCRIPTS / "resolve_terminology_urls.py"),
              str(episode_dir)],
-        ), note="HTTP: Wikipedia REST summary lookups for people/companies/books")
+        ), note="HTTP: Exa entity links + Wikidata X handles (Wikipedia fallback)")
 
     def _chapters_chain() -> None:
         # Most publisher pages carry no `(00:00) Title` timeline, so the

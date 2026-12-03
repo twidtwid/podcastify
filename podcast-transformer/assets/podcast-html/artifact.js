@@ -7,7 +7,11 @@ const PodcastArtifacts = (() => {
     const model = JSON.parse(document.getElementById("episode-data").textContent);
     if (model.episode) model.episode.episode_url = safeUrl(model.episode.episode_url);
     ["terms", "links", "read_next"].forEach((key) => {
-      (model[key] || []).forEach((item) => { if (item) item.url = safeUrl(item.url); });
+      (model[key] || []).forEach((item) => {
+        if (!item) return;
+        item.url = safeUrl(item.url);
+        item.x_url = /^https:\/\/(x|twitter)\.com\/[A-Za-z0-9_]{1,15}$/.test(String(item.x_url || "")) ? item.x_url : "";
+      });
     });
     model.links = (model.links || []).filter((l) => l && l.url);
     return model;
@@ -213,7 +217,7 @@ const PodcastArtifacts = (() => {
           <li class="entity" data-cat="${esc(cat)}">
             <span class="dot" aria-hidden="true"></span>
             <div>
-              <div class="name-row">${nameMarkup}</div>
+              <div class="name-row">${nameMarkup}${xLink(t.x_url)}</div>
               ${t.notes ? `<div class="note">${esc(t.notes)}</div>` : ""}
             </div>
           </li>`;
@@ -227,6 +231,12 @@ const PodcastArtifacts = (() => {
     return sections.join("");
   }
 
+  function xLink(url) {
+    if (!url) return "";
+    const handle = url.replace(/^https:\/\/(x|twitter)\.com\//, "");
+    return ` <a class="x-handle" href="${esc(url)}"${extAttrs(url)}>@${esc(handle)}</a>`;
+  }
+
   function personProfiles(model, names) {
     // Return an ordered list of {name, notes, url} for the given names,
     // using terminology entries for the bio + link, and falling back to
@@ -237,14 +247,14 @@ const PodcastArtifacts = (() => {
     for (const name of names) {
       const term = termByName.get(name);
       if (!term) {
-        out.push({ name, notes: "", url: "" });
+        out.push({ name, notes: "", url: "", x_url: "" });
         continue;
       }
       const link = term.url || (model.links || []).find((l) => {
         const labelLower = (l.label || "").toLowerCase();
         return labelLower.includes(name.toLowerCase()) || labelLower.includes(name.split(" ")[0].toLowerCase());
       })?.url || "";
-      out.push({ name: term.term, notes: term.notes || "", url: link });
+      out.push({ name: term.term, notes: term.notes || "", url: link, x_url: term.x_url || "" });
     }
     return out;
   }
@@ -252,7 +262,7 @@ const PodcastArtifacts = (() => {
   function profileBlock(profile, isFirst) {
     return `
       ${isFirst ? "" : '<hr class="profile-divider">'}
-      <p class="guest-name">${esc(profile.name)}</p>
+      <p class="guest-name">${esc(profile.name)}${xLink(profile.x_url)}</p>
       ${profile.notes ? `<p class="guest-bio">${esc(profile.notes)}</p>` : ""}
       ${profile.url ? `<a class="link" href="${esc(profile.url)}"${extAttrs(profile.url)}>${esc(profile.url.replace(/^https?:\/\//, "").replace(/\/$/, ""))} ↗</a>` : ""}`;
   }

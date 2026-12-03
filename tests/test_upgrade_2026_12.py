@@ -99,7 +99,7 @@ class NoAnthropicBackendTests(unittest.TestCase):
         # The pipeline is local/free by design (Ollama, Ollama Cloud,
         # OpenRouter by explicit choice). A paid Anthropic fallback must not
         # come back.
-        pattern = re.compile(r"api\.anthropic\.com|ANTHROPIC_API_KEY|x-api-key|claude-(haiku|sonnet|opus)", re.I)
+        pattern = re.compile(r"api\.anthropic\.com|ANTHROPIC_API_KEY|anthropic-version|claude-(haiku|sonnet|opus)", re.I)
         hits = [
             f"{path.name}:{number}"
             for path in sorted(SCRIPTS_DIR.glob("*.py"))
