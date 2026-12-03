@@ -41,6 +41,7 @@ class UrlIngestManifestTests(unittest.TestCase):
                 "99pi",
                 "conversations_with_tyler",
                 "dwarkesh",
+                "ground_truths",
                 "youtube",
             },
         )
@@ -54,6 +55,7 @@ class UrlIngestManifestTests(unittest.TestCase):
                 "conversations_with_tyler.json",
                 "dwarkesh.json",
                 "foundmyfitness.json",
+                "ground_truths.json",
                 "lenny_substack.json",
                 "nbim.json",
                 "new_yorker.json",
@@ -1023,6 +1025,68 @@ class UrlIngestSubstackProviderTests(unittest.TestCase):
         self.assertEqual(turns[0]["speaker"], "SPEAKER_00")
         self.assertEqual(turns[1]["speaker"], "SPEAKER_01")
         self.assertGreater(turns[0]["word_count"], 0)
+
+    def test_ground_truths_substack_collapses_noise_speaker_cluster(self) -> None:
+        # Ground Truths (erictopol.substack.com) diarizes like Dwarkesh
+        # (speaker_map: null, raw SPEAKER_NN labels) but its real payload
+        # (Deborah Cohen episode, 2026-08-23) also spun up a spurious third
+        # cluster from two backchannel words 58 minutes apart, plus one
+        # segment with no speaker tag at all. Both must fold into the two
+        # real speakers rather than surface as unresolvable turns.
+        url = "https://erictopol.substack.com/p/deborah-cohen-the-wellness-industrial"
+        transcript_url = "https://substackcdn.com/video_upload/post/207850718/a1f92063/transcription.json?Expires=9999999999&Signature=test"
+        episode_dir = self.url_ingest.ingest_url(
+            url,
+            self.out_root,
+            fetcher=self.fixture_fetcher(
+                {
+                    url: self.fixtures / "ground_truths" / "page.html",
+                    transcript_url: self.fixtures / "ground_truths" / "transcription.json",
+                }
+            ),
+        )
+        turns = json.loads((episode_dir / "source" / "transcript.turns.json").read_text(encoding="utf-8"))
+        speakers = {t["speaker"] for t in turns}
+        self.assertEqual(speakers, {"SPEAKER_00", "SPEAKER_01"})
+        self.assertNotIn("SPEAKER_02", speakers)
+        self.assertNotIn("SPEAKER", speakers)
+        # The backchannel/untagged text is preserved, folded into the guest's
+        # turn (the real speaker talking immediately around that time).
+        guest_text = " ".join(t["text"] for t in turns if t["speaker"] == "SPEAKER_00")
+        self.assertIn("Mm-hmm.", guest_text)
+        self.assertIn("We've got through a lot.", guest_text)
+        host_text = " ".join(t["text"] for t in turns if t["speaker"] == "SPEAKER_01")
+        self.assertIn("Thanks.", host_text)
+        provenance = json.loads((episode_dir / "working" / "_url_ingest.json").read_text(encoding="utf-8"))
+        self.assertEqual(provenance["provider_id"], "ground_truths")
+
+    def test_resolve_segment_speakers_folds_tiny_backchannel_cluster(self) -> None:
+        # Focused unit test on the collapse logic itself, independent of the
+        # full ingest path. Mirrors the real observed shape at small scale:
+        # two real speakers, a 1-word noise cluster, and an untagged segment.
+        payload = [
+            {"speaker": "SPEAKER_00", "start": 0, "end": 2, "text": "This is a long enough opening turn to clearly dominate the word count here well past any reasonable noise threshold."},
+            {"speaker": "SPEAKER_02", "start": 2, "end": 3, "text": "Mm-hmm."},
+            {"start": 3, "end": 4, "text": "Right."},
+            {"speaker": "SPEAKER_01", "start": 4, "end": 6, "text": "And this is the other real speaker's substantive reply to that point, also comfortably past the noise threshold."},
+        ]
+        turns = self.url_ingest.substack_json_to_turns(payload, {})
+        speakers = [t["speaker"] for t in turns]
+        self.assertNotIn("SPEAKER_02", speakers)
+        self.assertNotIn("SPEAKER", speakers)
+        self.assertEqual(speakers, ["SPEAKER_00", "SPEAKER_01"])
+        self.assertIn("Mm-hmm.", turns[0]["text"])
+        self.assertIn("Right.", turns[0]["text"])
+
+    def test_resolve_segment_speakers_leaves_clean_two_speaker_transcript_untouched(self) -> None:
+        # Regression guard: exactly 2 distinct speakers must never trigger
+        # the collapse path — this is the Dwarkesh/Lenny common case.
+        payload = [
+            {"speaker": "SPEAKER_00", "start": 0, "end": 2, "text": "First."},
+            {"speaker": "SPEAKER_01", "start": 2, "end": 4, "text": "Second."},
+        ]
+        turns = self.url_ingest.substack_json_to_turns(payload, {})
+        self.assertEqual([t["speaker"] for t in turns], ["SPEAKER_00", "SPEAKER_01"])
 
     def test_substack_duration_seconds_from_segment_list(self) -> None:
         # Real transcription.json is a flat list of {start, end, text, ...}

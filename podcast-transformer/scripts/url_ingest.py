@@ -18,6 +18,7 @@ import sys
 import tempfile
 import urllib.parse
 import urllib.request
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -910,6 +911,62 @@ def _word_count(text: str) -> int:
     return len(re.findall(r"\b[\w'-]+\b", text))
 
 
+_NOISE_SPEAKER_MAX_WORDS = 15
+
+
+def _resolve_segment_speakers(
+    raw_segments: list[Any], speaker_map: dict[str, str]
+) -> list[tuple[str, dict[str, Any]]]:
+    """Resolve each segment to its (speaker label, segment) pair, folding
+    tiny diarization clusters into the nearest real speaker.
+
+    WhisperX-style diarization occasionally spins up a spurious extra
+    speaker ID for a brief backchannel interjection ("Mm-hmm.", "Right.")
+    or emits a segment with no speaker tag anywhere — never enough words
+    for resolve_speaker_aliases' LLM call to identify, and never enough to
+    be a real third participant. Observed live on Ground Truths / Deborah
+    Cohen (2026-08-23): a clean 2-speaker interview diarized into
+    SPEAKER_00 (6643 words), SPEAKER_01 (2148 words), SPEAKER_02 (2 words
+    total — "Mm-hmm." and "Thanks.", 58 minutes apart), and one untagged
+    segment (5 words, no speaker key on the segment or any word). Left
+    alone, both surface as unresolvable "SPEAKER_02:" / "SPEAKER:" turns in
+    the final transcript. Fold them into whichever real speaker was talking
+    immediately before (or, if the noise segment opens the episode, the
+    first real speaker to follow) — a backchannel interjection sits inside
+    someone else's turn, so silent absorption reads naturally, and nothing
+    is invented or dropped.
+    """
+    resolved: list[tuple[str, dict[str, Any]]] = []
+    for segment in raw_segments:
+        if not isinstance(segment, dict):
+            continue
+        speaker_key = clean_text(_segment_speaker(segment))
+        resolved.append((speaker_map.get(speaker_key, speaker_key), segment))
+
+    word_totals: dict[str, int] = defaultdict(int)
+    for label, segment in resolved:
+        word_totals[label] += _word_count(str(segment.get("text") or ""))
+    distinct = set(word_totals)
+    if len(distinct) < 3:
+        return resolved
+    noisy = {label for label, count in word_totals.items() if count < _NOISE_SPEAKER_MAX_WORDS}
+    if not noisy or len(distinct - noisy) < 2:
+        # Never collapse down to fewer than 2 real speakers left standing.
+        return resolved
+
+    filled: list[str | None] = []
+    last_real: str | None = None
+    for label, _segment in resolved:
+        if label in noisy:
+            filled.append(last_real)
+        else:
+            last_real = label
+            filled.append(label)
+    first_real = next((label for label in filled if label is not None), None)
+    filled = [label if label is not None else first_real for label in filled]
+    return [(filled[i], resolved[i][1]) for i in range(len(resolved))]
+
+
 def substack_json_to_turns(data: Any, speaker_map: dict[str, str]) -> list[dict[str, Any]]:
     """Render a Substack transcription.json into structured speaker turns.
 
@@ -918,17 +975,15 @@ def substack_json_to_turns(data: Any, speaker_map: dict[str, str]) -> list[dict[
     segments (one per sentence); without merging, the transcript browser
     re-tags every sentence with the speaker name, drowning the page in
     `Eric Ries: ...` repetitions instead of one labeled turn followed by
-    flowing prose.
+    flowing prose. Tiny spurious diarization clusters (backchannel noise,
+    untagged segments) are folded into the nearest real speaker first — see
+    `_resolve_segment_speakers`.
     """
     raw_segments = data
     if isinstance(data, dict):
         raw_segments = data.get("segments") or data.get("transcript") or []
     turns: list[dict[str, Any]] = []
-    for segment in raw_segments:
-        if not isinstance(segment, dict):
-            continue
-        speaker_key = clean_text(_segment_speaker(segment))
-        speaker = speaker_map.get(speaker_key, speaker_key)
+    for speaker, segment in _resolve_segment_speakers(raw_segments, speaker_map):
         text = clean_text(str(segment.get("text") or ""))
         if not text:
             continue

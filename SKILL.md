@@ -30,6 +30,7 @@ Preferred input is a supported publisher episode URL. 1.0 supports:
 - The Tim Ferriss Show
 - Conversations with Tyler
 - Dwarkesh Podcast
+- Ground Truths (Eric Topol)
 - NBIM's "In Good Company" — article page + YouTube auto-captions (`article_youtube_captions`)
 - Generic YouTube fallback — any youtube.com / youtu.be URL routed through yt-dlp auto-captions (`youtube_captions`)
 
