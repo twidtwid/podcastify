@@ -1,0 +1,10 @@
+# Everything the core pipeline needs beyond the Python standard library.
+# Exact pins, checked 2026-12-03 (each release is at least two weeks old).
+#
+#   uv run --python 3.12 --with-requirements requirements-dev.txt python -m pytest tests/ -q
+#
+# pillow draws final/og-card.png (the social card). The pipeline itself is
+# stdlib-only; without Pillow the card step is skipped with a warning.
+pillow==13.0.0
+# Test runner only.
+pytest==9.2.0

@@ -3,11 +3,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/downloads/)
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS-lightgrey.svg)](#install)
-[![Release: 1.0.4](https://img.shields.io/badge/release-1.0.4-brightgreen.svg)](CHANGELOG.md)
+[![Release: 1.1.0](https://img.shields.io/badge/release-1.1.0-brightgreen.svg)](CHANGELOG.md)
 
 Turn a podcast episode into two self-contained HTML artifacts you can actually keep — a one-page **briefing** that replaces the podcast for a reader who isn't going to listen, and an **annotated transcript** with a sticky chapter rail and in-text search.
 
-One command. ~3 minutes per episode. Fully local by default. Zero cloud API costs.
+One command. One to two minutes per hour-long episode on local models. Fully local by default. Zero cloud API costs.
 
 ```
 /podcastextract https://www.lennysnewsletter.com/p/how-to-build-a-company-that-withstands
@@ -74,7 +74,13 @@ Runtime dependencies:
   ollama pull qwen3.6:35B-a3b-nvfp4
   ```
 
-`browse-cli` is optional. It is only needed as an advanced fallback for pages where direct HTTP fetching cannot access a transcript that is visible in your own browser.
+Python 3.10 or newer. The pipeline itself is standard library only. [Pillow](https://python-pillow.org) draws the social card and `pytest` runs the tests; both are pinned in [`requirements-dev.txt`](requirements-dev.txt):
+
+```bash
+uv run --python 3.12 --with-requirements requirements-dev.txt python -m pytest tests/ -q
+```
+
+`yt-dlp` is needed only for the YouTube caption providers. `browse-cli` is optional. It is only needed as an advanced fallback for pages where direct HTTP fetching cannot access a transcript that is visible in your own browser.
 
 ### Optional: raw-audio dependencies (experimental)
 
@@ -120,6 +126,9 @@ Supported 1.0 publisher pages:
 - The Tim Ferriss Show
 - Conversations with Tyler
 - Dwarkesh Podcast
+- Ground Truths (Eric Topol)
+- Omny-hosted shows (`omny.fm/shows/…`), with the publisher's speaker turns and timestamps
+- Apple Podcasts episode URLs (`podcasts.apple.com/…?i=…`), routed to the episode's real host when that host is supported (today: Omny)
 - NBIM's "In Good Company" — article page + YouTube auto-captions (`article_youtube_captions`)
 - Generic YouTube fallback — any youtube.com / youtu.be URL routed through yt-dlp auto-captions (`youtube_captions`)
 
@@ -206,7 +215,11 @@ These env vars cover the model and location knobs. Defaults work out of the box.
 | `PODCAST_SHARPEN_MODEL` | `qwen3.6:35B-a3b-nvfp4` | per-item rewrites + entity categorization |
 | `PODCAST_OLLAMA_URL` | `http://localhost:11434/api/chat` | Ollama endpoint (point at a remote LAN host if you don't want both models locally) |
 | `PODCAST_OUTPUT_ROOT` | `<repo>/podcast-output` | where rendered episode packages and the library `index.html` are written (`--out-root` overrides it) |
-| `PODCAST_PUBLIC_BASE_URL` | `http://localhost:8000` | absolute base for `og:url`/`og:image` in the social card. Point at wherever you serve `PODCAST_OUTPUT_ROOT`; a real unfurl needs a publicly reachable URL |
+| `PODCAST_PUBLIC_BASE_URL` | unset | absolute base for `og:url`/`og:image` in the social card. Point at wherever you serve `PODCAST_OUTPUT_ROOT`; a real unfurl needs a publicly reachable URL. Unset: no `og:url`, and `og:image` points at the sibling `og-card.png` |
+| `PODCAST_LLM_CONCURRENCY` | `4` | how many per-item model calls (sharpen, enrich) run at once |
+| `PODCAST_OLLAMA_KEEP_ALIVE` | `30m` | how long Ollama keeps a model loaded after a call |
+| `PODCAST_SEQUENTIAL` | unset | `1` runs the notes, terminology and chapter chains one after another (same as `--sequential`) |
+| `OPENROUTER_API_KEY` | unset | only read when a model name starts with `openrouter:` |
 
 Dump the active config any time:
 
@@ -214,7 +227,7 @@ Dump the active config any time:
 python3 ~/.claude/skills/podcastextract/podcast-transformer/scripts/extract_one.py --show-config /dev/null
 ```
 
-Paid Anthropic API fallback (skip Ollama entirely): `--draft-backend api` with `ANTHROPIC_API_KEY` set.
+No local GPU, or a local model that fails on a long episode: run the model steps on Ollama Cloud (`PODCAST_DRAFT_MODEL=gemma4:31b-cloud PODCAST_SHARPEN_MODEL=gemma4:31b-cloud`, needs `ollama signin`) or on OpenRouter (`openrouter:<vendor>/<model>` with `OPENROUTER_API_KEY` set). [`SKILL.md`](SKILL.md) has measured times, cost and the trade-offs. There is no Anthropic backend.
 
 ## Get help
 
