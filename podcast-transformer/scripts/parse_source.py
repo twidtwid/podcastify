@@ -36,6 +36,7 @@ import shutil
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 URL_RE = re.compile(r"https?://[^\s)\]]+")
 CHAPTER_RE = re.compile(
@@ -79,8 +80,10 @@ METADATA_SPEAKER_PREFIXES: frozenset[str] = frozenset({
     "language",
     "format",
 })
-BULLET_LINK_RE = re.compile(r"^\s*[••\-\*]\s*([^:\n]{2,80}?):\s*(https?://\S+)")
-MD_LINK_RE = re.compile(r"\[([^\]]{2,80})\]\((https?://[^)\s]+)\)")
+# A publisher may repeat the entire URL as the label, including its scheme
+# colon and long article slug. Keep the short limit only for prose labels.
+BULLET_LINK_RE = re.compile(r"^\s*[•*-]\s*(https?://\S+?|[^:\n]{2,80}?):\s*(https?://\S+)")
+MD_LINK_RE = re.compile(r"\[(https?://[^\]\s]+|[^\]]{2,80})\]\((https?://[^)\s]+)\)")
 # Guest detection runs on structured signals only — the publisher's title and
 # the canonical URL slug. The legacy prose miners (`<Name> is the founder/CEO/…`,
 # `Where to find <Name>`) overfit Lenny's specific show-notes voice and broke
@@ -93,8 +96,34 @@ MD_LINK_RE = re.compile(r"\[([^\]]{2,80})\]\((https?://[^)\s]+)\)")
 # been removed and the slug derivation now uses guest-name-only.
 
 
-def clean_url(u: str) -> str:
-    return u.rstrip(",.;)…")
+def clean_url(u: str, label: str = "") -> str:
+    url = u.rstrip(",.;):…")
+    # A repeated publisher URL sometimes adds only tracking to the destination.
+    base, _, query = url.partition("?")
+    if label == base and query and "#" not in query and all(
+        field.lower().startswith("utm_") for field in query.split("&")
+    ):
+        return base
+    return url
+
+
+def is_platform_link(url: str) -> bool:
+    """Exclude listening controls, publisher navigation and individual posts."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return True
+    host = (parts.hostname or "").removeprefix("www.")
+    path = parts.path.strip("/").lower()
+    if host in {"spotify.com", "open.spotify.com", "podcasts.apple.com", "itunes.apple.com", "pca.st"}:
+        return True
+    if host in {"youtube.com", "m.youtube.com"}:
+        return not path or path.startswith(("@", "c/", "channel/", "user/"))
+    if host in {"x.com", "twitter.com", "mobile.twitter.com"}:
+        return "status" in path.split("/")
+    if host == "substack.com" or host.endswith(".substack.com"):
+        return not path.startswith("p/")
+    return False
 
 
 def rank_url(url: str) -> int:
@@ -144,15 +173,15 @@ def extract_links(text: str) -> list[dict[str, str]]:
         m = BULLET_LINK_RE.match(line)
         if m:
             label = m.group(1).strip()
-            url = clean_url(m.group(2))
+            url = clean_url(m.group(2), label)
             key = (label.lower(), url)
-            if key not in seen and url.startswith(("http://", "https://")):
+            if key not in seen and not is_platform_link(url):
                 seen.add(key)
                 pairs.append({"label": label, "url": url})
     for m in MD_LINK_RE.finditer(text):
         label = m.group(1).strip()
-        url = clean_url(m.group(2))
-        if len(label) < 2:
+        url = clean_url(m.group(2), label)
+        if len(label) < 2 or is_platform_link(url):
             continue
         if url.endswith("...") or url.endswith("…"):
             continue

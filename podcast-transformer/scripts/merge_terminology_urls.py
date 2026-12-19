@@ -10,6 +10,8 @@ Matching strategy:
 - Case-insensitive substring match between the link label and the
   terminology `name` (after stripping common decorators: "— Wikipedia",
   "by <author>", "(podcast)", etc.).
+- For URL labels, match the destination's own domain, model slug or
+  profile handle. Leave ambiguous names alone.
 - If terminology has no entry for a label, optionally append it as a new
   `confidence: medium` term so it still shows up in the inspector.
 
@@ -23,10 +25,12 @@ import argparse
 import json
 import re
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 CLEAN_TRAIL_RE = re.compile(
     r"\s*(?:[—\-–]\s*(?:wikipedia|podcast|book site|book|newsletter|substack|website)|"
@@ -45,6 +49,83 @@ def clean_label(label: str) -> str:
     label = CLEAN_TRAIL_RE.sub("", label).strip()
     label = BY_AUTHOR_RE.sub("", label).strip()
     return label
+
+
+def _words(value: str) -> list[str]:
+    text = unicodedata.normalize("NFKD", unquote(value).casefold())
+    return re.findall(r"[a-z0-9]+", "".join(c for c in text if not unicodedata.combining(c)))
+
+
+def _address(url: str) -> tuple[str, list[str]]:
+    parts = urlsplit(url)
+    return (parts.hostname or "").removeprefix("www."), [p for p in parts.path.split("/") if p]
+
+
+def _x_profile(url: str) -> bool:
+    host, parts = _address(url)
+    return (host in {"x.com", "twitter.com"} and len(parts) == 1
+            and bool(re.fullmatch(r"[A-Za-z0-9_]{1,15}", parts[0])))
+
+
+def _url_match(url: str, terminology: list[dict]) -> dict | None:
+    """Score complete identifiers above aliases. A tied alias proves nothing."""
+    host, path = _address(url)
+    linkedin = host == "linkedin.com" and len(path) == 2 and path[0] == "in"
+    profile = linkedin or _x_profile(url)
+    if not profile and host in {"linkedin.com", "x.com", "twitter.com"}:
+        return None
+    labels = host.split(".")
+    domain = "".join(_words(labels[0]))
+    branded_domain = "".join(_words(labels[1])) + domain if len(labels) == 3 else ""
+    slug = _words(path[-1]) if path else []
+    handle = "".join(slug)
+    # In model launch titles the family/version precedes the specific name.
+    # E.g. "introducing-gemini-4-carbon" belongs to Carbon, not Gemini.
+    model_names = {word for i, word in enumerate(slug) if i and slug[i-1].isdigit()}
+
+    def score(entry: dict) -> int:
+        words = _words(entry.get("term") or entry.get("name") or "")
+        if not words:
+            return 0
+        name = "".join(words)
+        category = entry.get("category") or ""
+        person = category in {"person", ""} and len(words) >= 2
+        if profile:
+            if handle == name:
+                return 100
+            if not person or not handle.startswith(words[0]):
+                return 0
+            if handle[:-1] == name or handle.endswith(words[-1]):
+                return 90  # trailing initial or an intervening middle name
+            if (linkedin and len(words[0]) >= 4 and handle.endswith(words[-1][0])
+                    and handle.startswith(words[0] + words[-1][:2])):
+                return 60  # abbreviated family name, only for a unique match
+            return 0
+        if not path:
+            if branded_domain == name:
+                return 105  # e.g. Google AI Studio at aistudio.google.com
+            if domain == name:
+                return 100
+            if person and len(words[0]) >= 4 and domain == words[0]:
+                return 60  # first-name personal site
+            return 0
+        if name == handle:
+            return 100
+        if category not in {"product", "concept", ""}:
+            return 0
+        model = words[-1]
+        if model in model_names and all(w in slug for w in words):
+            return 90
+        if len(slug) == 1 and model == handle and len(model) >= 4:
+            return 80  # model route omits the family prefix
+        if len(model) >= 4 and not model_names and all(w in slug for w in words):
+            return 70
+        return 0
+
+    scored = [(score(entry), entry) for entry in terminology]
+    best = max((value for value, _ in scored), default=0)
+    winners = [entry for value, entry in scored if value == best and value]
+    return winners[0] if len(winners) == 1 else None
 
 
 def url_is_live(url: str) -> bool:
@@ -129,12 +210,20 @@ def main(argv: list[str] | None = None) -> int:
     skipped = 0
     dead = 0
 
-    for link in links:
+    # Prefer a publisher-provided home page, then LinkedIn, then an X-only
+    # fallback. Still attach X separately to a person with a primary URL.
+    def priority(link: dict) -> int:
+        if _x_profile(link["url"]):
+            return 2
+        return int(_address(link["url"])[0] == "linkedin.com")
+
+    for link in sorted(links, key=priority):
         label = clean_label(link["label"])
         if not label:
             continue
         url = link["url"]
-        existing = by_name.get(label.lower())
+        url_label = label.startswith(("https://", "http://"))
+        existing = _url_match(url, terminology) if url_label else by_name.get(label.lower())
 
         # Try a looser match — but ONLY when the label is short enough that
         # it's likely the canonical name (modulo decorators), not a sentence
@@ -142,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         # book site" → matches "Eric Ries". But "Reflections on a movement |
         # Eric Ries (creator of the Lean Startup methodology)" must NOT
         # match Eric Ries, because that URL points to a different page.
-        if existing is None and len(label) <= 40:
+        if existing is None and not url_label and len(label) <= 40:
             for name_lc, term in by_name.items():
                 if not name_lc:
                     continue
@@ -152,18 +241,22 @@ def main(argv: list[str] | None = None) -> int:
                     break
 
         if existing is not None:
-            if not existing.get("url"):
+            attach_x = _x_profile(url) and not existing.get("x_url")
+            if not existing.get("url") or attach_x:
                 # Probe the URL before attaching: publisher show notes are
                 # littered with stale links (404s, moved pages) and a dead
                 # outlink in the briefing inspector is worse than no link.
                 if not url_is_live(url):
                     dead += 1
                     continue
-                existing["url"] = url
+                if not existing.get("url"):
+                    existing["url"] = url
+                if attach_x:
+                    existing["x_url"] = url
                 matched += 1
             else:
                 skipped += 1
-        elif args.add_missing:
+        elif args.add_missing and not url_label:
             if not url_is_live(url):
                 dead += 1
                 continue

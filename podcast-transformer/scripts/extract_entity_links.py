@@ -25,10 +25,9 @@ import re
 import sys
 from pathlib import Path
 
-# • Label: https://...  /  - Label: https://...
-BULLET_RE = re.compile(r"^\s*[••\-\*]\s*([^:\n]{2,80}?):\s*(https?://\S+)")
-# [Label](https://...)
-MD_LINK_RE = re.compile(r"\[([^\]]{2,80})\]\((https?://[^)\s]+)\)")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from parse_source import BULLET_LINK_RE, MD_LINK_RE, clean_url, is_platform_link
+
 # Drop truncated YouTube show-notes links: end with ... or … (often with /)
 TRUNCATED_RE = re.compile(r"(\.\.\.|…)/?$")
 
@@ -82,11 +81,6 @@ def repair_wiki_url(url: str, label: str) -> str | None:
     return m.group(1) + "_".join(parts)
 
 
-def clean_url(u: str) -> str:
-    u = u.rstrip(",.;)…")
-    return u
-
-
 # Ad-read sponsor triggers. Podcasts read a paid sponsor spot ("this episode is
 # brought to you by Mercury"); the publisher then lists the sponsor's link in the
 # show notes. Those brands are advertisements, not episode entities — detect them
@@ -137,7 +131,7 @@ def _is_sponsor_link(label: str, url: str, sponsors: set[str]) -> bool:
 def is_useful(url: str) -> bool:
     if not url.startswith(("http://", "https://")):
         return False
-    if TRUNCATED_RE.search(url):
+    if TRUNCATED_RE.search(url) or is_platform_link(url):
         return False
     # Skip obvious sponsor / utm links to keep the inspector clean — these are
     # almost never canonical entity pages.
@@ -169,7 +163,7 @@ def extract(text: str, sponsors: set[str] | None = None) -> list[dict]:
                 return
             url = repaired
         else:
-            url = clean_url(raw_url)
+            url = clean_url(raw_url, label)
         if not (is_useful(url) and is_entity_label(label)):
             return
         if _is_sponsor_link(label, url, sponsors):
@@ -179,7 +173,7 @@ def extract(text: str, sponsors: set[str] | None = None) -> list[dict]:
             pairs.append({"label": label, "url": url})
 
     for line in text.splitlines():
-        m = BULLET_RE.match(line)
+        m = BULLET_LINK_RE.match(line)
         if m:
             _consider(m.group(1).strip(), m.group(2))
 
@@ -205,6 +199,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         # Conventional locations
         candidates.extend([
+            ep / "source" / "_source_input.txt",
             ep / "source" / "_combined.txt",
             ep / "_combined.txt",
             ep / "source" / "user-notes.txt",

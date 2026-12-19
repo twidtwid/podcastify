@@ -433,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
 
     out_path.write_text(json.dumps(draft, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(f"Wrote draft to {out_path}")
-    print("Review, edit, and rename to episode.notes.json when satisfied.")
+    print("The pipeline promotes this draft to episode.notes.json automatically.")
     return 0
 
 
