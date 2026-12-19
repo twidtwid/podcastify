@@ -94,7 +94,7 @@ def main() -> None:
     src.add_argument("--prompt-file", help="generate via illo from this prompt file")
     src.add_argument("--remove", action="store_true", help="remove the illustration")
     ap.add_argument("--caption", default="", help="figcaption text")
-    ap.add_argument("--credit", default="illo", help="small muted credit tag (default: illo)")
+    ap.add_argument("--credit", default="", help="optional credit tag (default: empty)")
     ap.add_argument("--aspect", default="16:9", help="illo aspect when generating (default 16:9)")
     ap.add_argument("--ref", help="illo --ref model sheet (locks a custom character)")
     ap.add_argument("--max-width", type=int, default=1400)

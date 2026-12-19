@@ -289,6 +289,11 @@ PRs welcome. The pipeline is a chain of small scripts under [`podcast-transforme
 2. **Publisher coverage reports.** Notes from episodes on other publishers show the pipeline new edge cases, without committing transcripts.
 3. **Page improvements.** Layout, accessibility and print changes go to render-as-html's `podcast` shape.
 
+## Credits
+
+- Editorial mascot illustrations & character system: [illo](https://github.com/tmchow/illo-skill) ([illo-skill.com](https://illo-skill.com)) by Trevin Chow
+- Briefing, transcript, and social card rendering: [render-as-html](https://github.com/twidtwid/render-as-html)
+
 ## License
 
 [MIT](LICENSE).
