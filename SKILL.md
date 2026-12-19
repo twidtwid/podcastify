@@ -183,7 +183,7 @@ briefing feel hand-made and is the default finish unless the user says no.
 
 ```bash
 python3 "$PE/add_illo.py" <episode-dir> \
-  --prompt-file scene.txt --caption "…" --credit "illo · riso"
+  --prompt-file scene.txt --caption "…"
 # or use an image you already rendered:
 python3 "$PE/add_illo.py" <episode-dir> --image scene.png --caption "…"
 # take it out again:

@@ -202,7 +202,7 @@ briefing feel hand-made and is the default finish unless the user says no.
 
 ```bash
 python3 "$PE/add_illo.py" <episode-dir> \
-  --prompt-file scene.txt --caption "…" --credit "illo · riso"
+  --prompt-file scene.txt --caption "…"
 # or use an image you already rendered:
 python3 "$PE/add_illo.py" <episode-dir> --image scene.png --caption "…"
 # take it out again:
@@ -720,6 +720,11 @@ PRs welcome. The pipeline is a chain of small scripts under [`podcast-transforme
 1. **More publisher providers.** Add one JSON file under [`podcast-transformer/providers/`](podcast-transformer/providers/) for each new host. Use the smallest provider kind and hints that work for that site, and add a fixture.
 2. **Publisher coverage reports.** Notes from episodes on other publishers show the pipeline new edge cases, without committing transcripts.
 3. **Page improvements.** Layout, accessibility and print changes go to render-as-html's `podcast` shape.
+
+## Credits
+
+- Editorial mascot illustrations & character system: [illo](https://github.com/tmchow/illo-skill) ([illo-skill.com](https://illo-skill.com)) by Trevin Chow
+- Briefing, transcript, and social card rendering: [render-as-html](https://github.com/twidtwid/render-as-html)
 
 ## License
 
