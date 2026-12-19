@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: twidtwid/render-as-html
-          ref: 5431180b6313993e0dc7d24046cded2e4adea2f6 # hero illustration support
+          ref: e83ac4176e9c457484523d8169bc6dc73479e235 # main (v3.0.0 + hero-illo)
           path: render-as-html
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -35,10 +35,5 @@ jobs:
           python-version: "3.12"
       - name: Test pipeline and renderer integration
         run: uv run --isolated --python 3.12 --with-requirements requirements-dev.txt python -m pytest tests/ -q
-      - name: Check generated docs when present
-        run: |
-          for script in sync_docs.py scripts/sync_docs.py podcast-transformer/scripts/sync_docs.py; do
-            if [[ -f "$script" ]]; then
-              uv run --isolated --python 3.12 python "$script" --check
-            fi
-          done
+      - name: Check generated LLM docs
+        run: uv run --isolated --python 3.12 python podcast-transformer/scripts/sync_docs.py --check
