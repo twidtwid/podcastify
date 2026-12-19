@@ -3,12 +3,13 @@ from __future__ import annotations
 
 import argparse
 import base64
-import html
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,56 +17,11 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from pipeline_config import resolve_render_as_html
+
 SKILL_ROOT = Path(__file__).resolve().parents[1]
-ASSET_DIR = SKILL_ROOT / "assets" / "podcast-html"
-
-# Public base URL where the rendered library is served. Used to build
-# absolute og:url / og:image so Slack/Discord/X can unfurl a rich card.
-# Set PODCAST_PUBLIC_BASE_URL to the public URL of the library. When it is
-# unset the page carries no og:url and points og:image at the sibling
-# `og-card.png`, so nothing local (a localhost URL) is baked into a page
-# that may be published later.
-DEFAULT_PUBLIC_BASE = ""
-
-
-def public_base() -> str:
-    return os.environ.get("PODCAST_PUBLIC_BASE_URL", DEFAULT_PUBLIC_BASE).rstrip("/")
-
-
-def _meta(prop: str, content: str, *, name: bool = False) -> str:
-    attr = "name" if name else "property"
-    return f'<meta {attr}="{html.escape(prop, quote=True)}" content="{html.escape(content, quote=True)}">'
-
-
-def build_head_meta(package: dict[str, Any], slug: str, filename: str) -> str:
-    """Open Graph + Twitter card tags for a rich social unfurl."""
-    ep = package.get("episode", {})
-    title = (ep.get("short_title") or ep.get("title") or "Podcast briefing").strip()
-    desc = re.sub(r"\s+", " ", (ep.get("description") or "").strip())
-    if len(desc) > 300:
-        desc = desc[:299].rstrip() + "…"
-    guests = ", ".join(ep.get("guests") or [])
-    if guests and guests.lower() not in desc.lower():
-        desc = f"{guests} — {desc}" if desc else f"Conversation with {guests}."
-    site = (ep.get("podcast_title") or "Podcast library").strip()
-    base = public_base()
-    image_url = f"{base}/{slug}/final/og-card.png" if base else "og-card.png"
-    tags = [
-        _meta("og:type", "article"),
-        _meta("og:site_name", site),
-        _meta("og:title", title),
-        _meta("og:description", desc),
-        *([_meta("og:url", f"{base}/{slug}/final/{filename}")] if base else []),
-        _meta("og:image", image_url),
-        _meta("og:image:width", "1200"),
-        _meta("og:image:height", "630"),
-        _meta("twitter:card", "summary_large_image", name=True),
-        _meta("twitter:title", title, name=True),
-        _meta("twitter:description", desc, name=True),
-        _meta("twitter:image", image_url, name=True),
-        _meta("description", desc, name=True),
-    ]
-    return "\n".join(tags)
+BRIEFING = "podcast-at-a-glance.html"
+TRANSCRIPT = "annotated-transcript.html"
 
 
 def utc_now() -> str:
@@ -78,21 +34,16 @@ def read_json(path: Path) -> dict[str, Any]:
 
 def write_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    # Write to a temp file in the same dir then atomically rename, so a crash
-    # or kill mid-write can never leave a truncated JSON file that the next
-    # run's read_json would choke on (the pipeline runs parallel/killable).
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
-
-
-def esc_json_for_html(value: dict[str, Any]) -> str:
-    return (
-        json.dumps(value, ensure_ascii=False, separators=(",", ":"))
-        .replace("<", "\\u003c")
-        .replace(">", "\\u003e")
-        .replace("&", "\\u0026")
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
     )
+    try:
+        with tmp:
+            json.dump(value, tmp, ensure_ascii=False, indent=2)
+            tmp.write("\n")
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
 
 
 def seconds_to_timestamp(seconds: int | float | None) -> str:
@@ -379,7 +330,7 @@ def build_package(episode_dir: Path) -> dict[str, Any]:
         "schema_version": "podcast-transformer/package-v1",
         "generated_at": utc_now(),
         # Slug only, never the absolute path — this value is embedded verbatim in
-        # the package JSON and both HTML pages, so an absolute /Users/... path here
+        # the package JSON and both HTML pages, so an absolute home path here
         # leaks the home directory + install layout the moment a page is published.
         "episode_dir": episode_dir.name,
         "episode": {
@@ -502,40 +453,6 @@ def sync_uncertain_spans(episode_dir: Path, package: dict[str, Any]) -> None:
         write_json(sidecar_path, sidecar)
 
 
-def render_template(
-    template_name: str, package: dict[str, Any], title: str, head_meta: str = ""
-) -> str:
-    template = (ASSET_DIR / template_name).read_text(encoding="utf-8")
-    css = (ASSET_DIR / "artifact.css").read_text(encoding="utf-8")
-    app_js = (ASSET_DIR / "artifact.js").read_text(encoding="utf-8")
-    # title lands in HTML text/attribute context and is derived from scraped
-    # episode metadata, so it MUST be escaped. head_meta is already-escaped
-    # markup from build_head_meta(); css/app_js/data are trusted assets.
-    substitutions = {
-        "TITLE": html.escape(title),
-        "HEAD_META": head_meta,
-        "CSS": css,
-        "APP_JS": app_js,
-        "DATA_JSON": esc_json_for_html(package),
-    }
-    # Single pass over the ORIGINAL template: substituted content is never
-    # re-scanned, so a field containing a literal "{{DATA_JSON}}" (etc.)
-    # cannot trigger a second-pass expansion / content injection.
-    return re.sub(
-        r"\{\{(TITLE|HEAD_META|CSS|APP_JS|DATA_JSON)\}\}",
-        lambda m: substitutions[m.group(1)],
-        template,
-    )
-
-
-def slim_for_glance(package: dict[str, Any]) -> dict[str, Any]:
-    """Strip transcript-only fields from the glance payload (drops ~100KB on a typical episode)."""
-    slim = dict(package)
-    slim.pop("turns", None)
-    slim.pop("keywords", None)
-    return slim
-
-
 ILLO_MAX_BYTES = 1_500_000
 ILLO_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
 
@@ -543,14 +460,15 @@ ILLO_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", "
 def load_illo(episode_dir: Path) -> dict[str, str] | None:
     """The hero illustration registered by add_illo.py, as a data URI.
 
-    It lives in `source/` (illo.json + the image) so every re-render keeps
-    it. It goes into the briefing's payload only, never into
-    episode.package.json or the transcript page."""
+    Both HTML islands receive the same illustration. The saved package stays lean.
+    """
     meta_path = episode_dir / "source" / "illo.json"
     if not meta_path.is_file():
         return None
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError("expected an illustration object")
         image_path = episode_dir / "source" / Path(str(meta.get("file") or "")).name
         mime = ILLO_MIME.get(image_path.suffix.lower())
         if not mime or not image_path.is_file() or image_path.stat().st_size > ILLO_MAX_BYTES:
@@ -568,44 +486,53 @@ def load_illo(episode_dir: Path) -> dict[str, str] | None:
     }
 
 
-def render_artifacts(episode_dir: Path, package: dict[str, Any], only: str = "all") -> None:
-    final_dir = episode_dir / "final"
-    final_dir.mkdir(parents=True, exist_ok=True)
-    write_json(final_dir / "episode.package.json", package)
-    write_verified_transcript(package, final_dir)
-    slug = episode_dir.name
+def _render_card(rah: Path, briefing: Path) -> None:
+    node = shutil.which("node")
+    if not node:
+        print("WARN: OG card skipped (Node.js is unavailable)", file=sys.stderr)
+        return
+    # The sibling CLI owns Chrome discovery (including OG_CARD_CHROME).
     try:
-        from og_card import generate_og_card
-        generate_og_card(package, final_dir / "og-card.png", public_base())
-    except Exception as exc:  # card is best-effort; never fail the build on it
-        print(f"WARN: og-card render skipped ({exc})", file=sys.stderr)
-    if only in {"all", "transcript"}:
-        markup = render_template(
-            "transcript-browser.html.tmpl",
-            package,
-            f"{package['episode']['short_title']} - Transcript",
-            build_head_meta(package, slug, "annotated-transcript.html"),
+        result = subprocess.run(
+            [node, str(rah / "bin/og-card.mjs"), str(briefing), "--inject"],
+            capture_output=True, text=True, timeout=90,
         )
-        (final_dir / "annotated-transcript.html").write_text(markup, encoding="utf-8")
-    if only in {"all", "glance"}:
-        glance_payload = slim_for_glance(package)
-        illo = load_illo(episode_dir)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"WARN: OG card skipped ({exc})", file=sys.stderr)
+        return
+    if result.returncode:
+        reason = result.stderr.strip().splitlines()
+        print(f"WARN: OG card skipped ({reason[0] if reason else result.returncode})", file=sys.stderr)
+
+
+def render_artifacts(episode_dir: Path, package: dict[str, Any], only: str = "all") -> None:
+    """Accept legacy --only values, but always render a matching pair."""
+    final_dir = episode_dir / "final"
+    package_path = final_dir / "episode.package.json"
+    if "illo" in package:
+        package = {k: v for k, v in package.items() if k != "illo"}
+    write_json(package_path, package)
+    write_verified_transcript(package, final_dir)
+    rah = resolve_render_as_html()
+    illo = load_illo(episode_dir)
+    with tempfile.TemporaryDirectory(prefix="podcast-render-") as scratch:
         if illo:
-            glance_payload["illo"] = illo
-        markup = render_template(
-            "glance-dashboard.html.tmpl",
-            glance_payload,
-            f"{package['episode']['short_title']} - Briefing",
-            build_head_meta(package, slug, "podcast-at-a-glance.html"),
+            package_path = Path(scratch) / "episode.package.json"
+            write_json(package_path, {**package, "illo": illo})
+        subprocess.run(
+            [sys.executable, str(rah / "bin/render-podcast"), str(package_path),
+             "-o", str(final_dir), "--replace"],
+            env={**os.environ, "RENDER_AS_HTML_REPO": str(rah)},
+            check=True, timeout=300, stdout=subprocess.DEVNULL,
         )
-        (final_dir / "podcast-at-a-glance.html").write_text(markup, encoding="utf-8")
+    _render_card(rah, final_dir / BRIEFING)
 
 
 # Patterns that indicate AI-slop regression in the rendered HTML.
 # Each is a string that should never appear in a clean briefing or transcript.
 # See references/design-principles.md for the rationale behind each removal.
 BANNED_RENDER_PATTERNS = (
-    # Old transcript-browser patterns that were deliberately removed.
+    # Old transcript patterns that were deliberately removed.
     "Copy turn",
     "audio navigation",
     "overflow: auto",
@@ -623,32 +550,18 @@ BANNED_RENDER_PATTERNS = (
 )
 
 EXTERNAL_RESOURCE_RES = (
-    re.compile(r"<script[^>]+src=['\"]https?:", re.I),
-    re.compile(r"<link[^>]+href=['\"]https?:", re.I),
-    re.compile(r"<img[^>]+src=['\"]https?:", re.I),
-    re.compile(r"<source[^>]+src=['\"]https?:", re.I),
-    re.compile(r"@import\s+['\"]?https?:", re.I),
-    re.compile(r"url\(\s*['\"]?https?:", re.I),
-    re.compile(r"fetch\(\s*['\"]https?:", re.I),
+    re.compile(r"""<(?:script|link|img|image|source|iframe|video|audio|embed|object|use)\b[^>]*?\s"""
+               r"""(?:src|href|data|poster|srcset)\s*=\s*['"]?\s*(?:https?:)?//""", re.I),
+    re.compile(r"""(?:@import\s+|(?:url|fetch)\(\s*)['"]?\s*(?:https?:)?//""", re.I),
+)
+EPISODE_DATA = re.compile(
+    r"""<script\s+type=["']application/json["']\s+id=["']episode-data["']\s*>(.*?)</script>""",
+    re.I | re.S,
 )
 
 REQUIRED_HTML_PRIMITIVES = {
-    "podcast-at-a-glance.html": (
-        "PodcastArtifacts.renderGlanceDashboard",
-        "folder-tabs",
-        "inspector-toggle",
-        "takeaway-tile",
-        "claim-card",
-        "entity-list",
-    ),
-    "annotated-transcript.html": (
-        "PodcastArtifacts.renderTranscriptBrowser",
-        "folder-tabs",
-        'type="search"',
-        "chapter-nav-item",
-        "data-copy-anchor",
-        'document.createElement("mark")',
-    ),
+    BRIEFING: ("folder-tabs", "inspector-toggle", "takeaway-tile", "claim-card"),
+    TRANSCRIPT: ("folder-tabs", "t-search", "copy-quote", "chapter-rail"),
 }
 
 
@@ -689,20 +602,70 @@ def link_coverage_findings(
     return []
 
 
+def _load_package(path: Path) -> dict[str, Any]:
+    data = read_json(path)
+    if (not isinstance(data, dict) or data.get("schema_version") != "podcast-transformer/package-v1"
+            or not isinstance(data.get("episode"), dict)):
+        raise ValueError("expected podcast-transformer/package-v1 with episode metadata")
+    for key, required in (("chapters", ("anchor_id", "turn_id")), ("turns", ("id", "speaker", "text")), ("terms", ())):
+        rows = data.get(key, [] if key == "terms" else None)
+        if not isinstance(rows, list) or (key == "turns" and not rows):
+            raise ValueError(f"missing or invalid {key}")
+        for row in rows:
+            if not isinstance(row, dict) or any(
+                not isinstance(row.get(field), str) or not row[field].strip() for field in required
+            ):
+                raise ValueError(f"invalid row in {key}")
+    if any(not isinstance(t.get("url") or "", str) for t in data.get("terms", [])):
+        raise ValueError("invalid term URL")
+    for key in ("claims", "takeaways"):
+        if not isinstance(data.get(key, []), list):
+            raise ValueError(f"invalid {key}")
+    if data.get("link_resolution") is not None and not isinstance(data["link_resolution"], dict):
+        raise ValueError("invalid link resolution")
+    return data
+
+
+def _lint_pair(final_dir: Path, failures: list[str], warnings: list[str]) -> None:
+    node = shutil.which("node")
+    if not node:
+        warnings.append("Node.js unavailable, skipping render-as-html lint")
+        return
+    try:
+        rah = resolve_render_as_html()
+    except RuntimeError as exc:
+        warnings.append(f"Skipping artifact lint. {exc}")
+        return
+    try:
+        lint = subprocess.run(
+            [node, str(rah / "scripts/lint-artifact.mjs"), str(final_dir / BRIEFING), str(final_dir / TRANSCRIPT)],
+            capture_output=True, text=True, timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        failures.append(f"render-as-html lint failed: {exc}")
+        return
+    if lint.returncode:
+        failures.append(f"render-as-html lint failed (exit {lint.returncode})\n{lint.stdout}{lint.stderr}")
+
+
 def validate_artifacts(episode_dir: Path) -> int:
     final_dir = episode_dir / "final"
-    failures: list[str] = []  # hard errors that break the build
-    warnings: list[str] = []  # degraded output; build succeeds but flags issue
+    failures: list[str] = []
+    warnings: list[str] = []
     package_path = final_dir / "episode.package.json"
-    if not package_path.exists():
-        failures.append(f"missing {package_path}")
+    package = None
+    try:
+        package = _load_package(package_path)
+    except (OSError, ValueError) as exc:
+        failures.append(f"missing or invalid {package_path.name}: {exc}")
     else:
-        package = read_json(package_path)
         chapters = package.get("chapters", [])
         anchors = [c["anchor_id"] for c in chapters]
         if len(anchors) != len(set(anchors)):
             failures.append("chapter anchor ids are not unique")
-        turn_ids = {turn["id"] for turn in package.get("turns", [])}
+        turn_ids = {turn["id"] for turn in package["turns"]}
+        if len(turn_ids) != len(package["turns"]):
+            failures.append("turn ids are not unique")
         missing = [c["turn_id"] for c in chapters if c["turn_id"] not in turn_ids]
         if missing:
             failures.append(f"chapter turn targets missing: {missing[:5]}")
@@ -722,36 +685,63 @@ def validate_artifacts(episode_dir: Path) -> int:
             else:
                 seen[tid] = i
         failures.extend(link_coverage_findings(package.get("terms", []), package.get("link_resolution"), warnings))
-    for name in ["annotated-transcript.html", "podcast-at-a-glance.html", "transcript.verified.md", "metadata.sidecar.json"]:
-        if not (final_dir / name).exists():
+    for name in (TRANSCRIPT, BRIEFING, "transcript.verified.md", "metadata.sidecar.json"):
+        if not (final_dir / name).is_file():
             failures.append(f"missing final/{name}")
-    for html_name in ("annotated-transcript.html", "podcast-at-a-glance.html"):
-        html_path = final_dir / html_name
-        if not html_path.exists():
+
+    islands = []
+    for name, markers in REQUIRED_HTML_PRIMITIVES.items():
+        page = final_dir / name
+        if not page.is_file():
             continue
-        text = html_path.read_text(encoding="utf-8")
-        # Skip the embedded <script type="application/json"> payload so that
-        # banned strings appearing in the data don't trip the visual check.
-        visible = _strip_embedded_payload(text)
-        if not re.search(r'<link\b[^>]*\brel=["\']icon["\'][^>]*\bhref=["\']data:,["\']', text, re.I):
-            failures.append(f"{html_name} missing blank data favicon")
-        if not re.search(r'<script\s+type=["\']application/json["\']\s+id=["\']episode-data["\']>', text, re.I):
-            failures.append(f"{html_name} missing embedded episode-data JSON island")
-        for rx in EXTERNAL_RESOURCE_RES:
-            match = rx.search(text)
-            if match:
-                failures.append(f"{html_name} contains external resource reference: {match.group(0)[:80]}")
-                break
-        if re.search(r'\brole=["\']tab(?:list)?["\']|\baria-selected=', text, re.I):
-            failures.append(f"{html_name} uses ARIA tab roles for folder navigation")
-        if 'aria-current="page"' not in text:
-            failures.append(f"{html_name} folder tabs missing aria-current on active page")
-        for primitive in REQUIRED_HTML_PRIMITIVES.get(html_name, ()):
-            if primitive not in text:
-                failures.append(f"{html_name} missing required primitive marker: {primitive}")
+        text = page.read_text(encoding="utf-8")
+        matches = EPISODE_DATA.findall(text)
+        if len(matches) != 1:
+            failures.append(f"{name} must contain exactly one episode-data JSON island")
+        else:
+            try:
+                island = json.loads(matches[0])
+                if not isinstance(island, dict) or not isinstance(island.get("episode"), dict):
+                    raise ValueError("missing episode metadata")
+                islands.append(island)
+            except ValueError as exc:
+                failures.append(f"{name} invalid episode-data: {exc}")
+
+        # Never interpret quoted transcript content as page markup or navigation.
+        visible = EPISODE_DATA.sub("", text)
+        if not re.search(r"""<html\b[^>]*\sdata-shape=["']podcast["']""", visible, re.I):
+            failures.append(f'{name} missing data-shape="podcast"')
+        if not re.search(r"""<link\b[^>]*\brel=["']icon["'][^>]*\bhref=["']data:,["']""", visible, re.I):
+            failures.append(f"{name} missing blank data favicon")
+        if any(rx.search(visible) for rx in EXTERNAL_RESOURCE_RES):
+            failures.append(f"{name} contains external resource reference")
+        if re.search(r"""\brole=["']tab(?:list)?["']|\baria-selected=""", visible, re.I):
+            failures.append(f"{name} uses ARIA tab roles for folder navigation")
+        if not re.search(r"""<a\b[^>]*\bfolder-tab\b[^>]*aria-current=["']page["']""", visible, re.I):
+            failures.append(f"{name} folder tabs missing aria-current on active page")
+        for marker in markers:
+            # An empty episode notes section has no cards. Its stylesheet still
+            # carries the marker, but a populated section needs actual markup.
+            section = {"takeaway-tile": "takeaways", "claim-card": "claims"}.get(marker)
+            if section and package and not package.get(section) and marker in visible:
+                continue
+            if f'class="{marker}"' not in visible and f'id="{marker}"' not in visible:
+                failures.append(f"{name} missing required primitive marker: {marker}")
         for banned in BANNED_RENDER_PATTERNS:
             if banned in visible:
-                failures.append(f"banned slop pattern found in {html_name}: {banned!r}")
+                failures.append(f"banned slop pattern found in {name}: {banned!r}")
+
+    if len(islands) == 2:
+        if islands[0] != islands[1]:
+            failures.append("episode-data islands differ between briefing and transcript")
+        if package is not None:
+            # render-podcast normalizes the episode directory on older packages.
+            if isinstance(package.get("episode_dir"), str):
+                package["episode_dir"] = Path(package["episode_dir"]).name
+            if {k: v for k, v in islands[0].items() if k != "illo"} != package:
+                failures.append("episode-data does not match episode.package.json")
+    if all((final_dir / name).is_file() for name in REQUIRED_HTML_PRIMITIVES):
+        _lint_pair(final_dir, failures, warnings)
     for failure in failures:
         print(f"FAIL: {failure}", file=sys.stderr)
     for warning in warnings:
@@ -760,16 +750,6 @@ def validate_artifacts(episode_dir: Path) -> int:
         return 1
     print("Podcast package artifacts are valid")
     return 0
-
-
-def _strip_embedded_payload(html: str) -> str:
-    """Remove the <script type="application/json" id="episode-data">...</script> block so banned-text checks ignore data."""
-    return re.sub(
-        r'<script\s+type="application/json"\s+id="episode-data">.*?</script>',
-        "",
-        html,
-        flags=re.DOTALL,
-    )
 
 
 def run_existing_validators(episode_dir: Path) -> int:
@@ -831,6 +811,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.choices["render"].add_argument("--only", choices=["all", "transcript", "glance"], default="all")
     args = parser.parse_args(argv)
     episode_dir = args.episode_dir.resolve()
+    try:
+        return _run_command(args, episode_dir)
+    except (RuntimeError, subprocess.SubprocessError, OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+def _run_command(args: argparse.Namespace, episode_dir: Path) -> int:
     if args.command == "export-json":
         package = build_package(episode_dir)
         write_json(episode_dir / "final" / "episode.package.json", package)

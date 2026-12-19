@@ -38,10 +38,21 @@ import sys
 import tempfile
 from pathlib import Path
 
+from pipeline_config import skill_roots
+
 SCRIPTS = Path(__file__).resolve().parent
-ILLO = Path(os.environ.get("ILLO_SCRIPT") or Path.home() / ".claude/skills/illo/scripts/illo.py")
 IMAGE_NAME = "illo-hero.jpg"
 META_NAME = "illo.json"
+
+
+def resolve_illo_script() -> Path:
+    override = os.environ.get("ILLO_SCRIPT", "").strip()
+    candidates = [Path(override).expanduser()] if override else []
+    candidates.extend(root / "illo/scripts/illo.py" for root in skill_roots())
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    sys.exit("illo engine not found. Install the illo skill, set ILLO_SCRIPT or pass --image")
 
 
 def sh(cmd: list[str], *, timeout: int) -> str:
@@ -51,6 +62,8 @@ def sh(cmd: list[str], *, timeout: int) -> str:
         sys.exit(f"command timed out after {timeout}s: {cmd[0]}")
     if result.returncode != 0:
         sys.exit(f"command failed: {' '.join(cmd)}\n{result.stderr or result.stdout}")
+    if result.stderr:
+        print(result.stderr.rstrip(), file=sys.stderr)
     return result.stdout
 
 
@@ -106,11 +119,8 @@ def main() -> None:
                 if not raw.is_file():
                     sys.exit(f"image not found: {raw}")
             else:
-                if not ILLO.is_file():
-                    sys.exit(f"illo engine not found at {ILLO}; install the illo skill "
-                             "or pass --image")
                 raw = Path(tmp) / "illo.png"
-                cmd = [sys.executable, str(ILLO), "generate", "--backend", "codex",
+                cmd = [sys.executable, str(resolve_illo_script()), "generate", "--backend", "codex",
                        "--aspect", args.aspect, "--out", str(raw)]
                 if args.ref:
                     cmd += ["--ref", args.ref]
@@ -126,8 +136,8 @@ def main() -> None:
             encoding="utf-8",
         )
 
-    # Re-render the briefing from the package already on disk.
-    sh([sys.executable, str(SCRIPTS / "podcast_build.py"), "render", str(ep), "--only", "glance"],
+    # Refresh both pages so their embedded episode packages agree.
+    sh([sys.executable, str(SCRIPTS / "podcast_build.py"), "render", str(ep)],
        timeout=300)
     briefing = ep / "final" / "podcast-at-a-glance.html"
     state = "removed illo from" if args.remove else "embedded illo into"

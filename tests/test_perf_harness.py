@@ -37,6 +37,9 @@ class PodcastPerfHarnessTests(unittest.TestCase):
         self.assertEqual(report["preflight"]["guests"], ["Eric Ries"])
         self.assertGreaterEqual(report["fixture"]["turns"], 200)
         self.assertEqual(report["validate_rc"], 0)
+        self.assertTrue(report["source_document"]["matching_payloads"])
+        self.assertEqual(report["primitives"]["primitive_files"],
+                         ["annotated-transcript.html", "podcast-at-a-glance.html"])
         self.assertTrue(report["source_document"]["clean"], report["source_document"]["violations"])
         self.assertTrue(report["primitives"]["clean"], report["primitives"]["missing"])
         self.assertFalse(harness.regressions(report))

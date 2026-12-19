@@ -7,9 +7,8 @@ measure repeatably:
 
 1. Build a complex Lenny-sized episode package from public metadata and a
    synthetic transcript shaped like a 99-minute interview.
-2. Verify URL ingest/parse metadata is rich enough to skip the
-   resolve_speakers LLM preflight for that episode shape.
-3. Time deterministic package build + HTML render + artifact validation.
+2. Verify that byline metadata alone never skips speaker resolution.
+3. Time package build, delegated render-as-html output and validation.
 4. Audit the generated HTML source-document contract and required primitives.
 
 The synthetic transcript is not copied from the paid/public episode transcript;
@@ -239,13 +238,25 @@ def write_lenny_fixture(out_root: Path) -> Path:
 
 def analyze_source_document(final_dir: Path) -> dict[str, Any]:
     violations: dict[str, list[str]] = {}
+    package = json.loads((final_dir / "episode.package.json").read_text(encoding="utf-8"))
+    payloads = []
     for name in ("podcast-at-a-glance.html", "annotated-transcript.html"):
         text = (final_dir / name).read_text(encoding="utf-8")
         hits: list[str] = []
+        if 'data-shape="podcast"' not in text:
+            hits.append("missing podcast shape")
         if '<link rel="icon" href="data:,">' not in text:
             hits.append("missing blank data favicon")
-        if 'type="application/json" id="episode-data"' not in text:
-            hits.append("missing episode-data island")
+        matches = podcast_build.EPISODE_DATA.findall(text)
+        if len(matches) != 1:
+            hits.append("expected one episode-data island")
+        else:
+            try:
+                payloads.append(json.loads(matches[0]))
+            except ValueError:
+                hits.append("invalid episode-data JSON")
+        if 'aria-current="page"' not in text:
+            hits.append("missing active folder tab")
         if re.search(r'\brole=["\']tab(?:list)?["\']|\baria-selected=', text, re.I):
             hits.append("folder tabs use ARIA tab roles")
         for rx in podcast_build.EXTERNAL_RESOURCE_RES:
@@ -254,7 +265,10 @@ def analyze_source_document(final_dir: Path) -> dict[str, Any]:
                 break
         if hits:
             violations[name] = hits
-    return {"clean": not violations, "violations": violations}
+    matching = payloads == [package, package]
+    if not matching:
+        violations["pair"] = ["fixture pages must both embed the complete episode package"]
+    return {"clean": not violations, "violations": violations, "matching_payloads": matching}
 
 
 def analyze_primitives(final_dir: Path) -> dict[str, Any]:
@@ -288,7 +302,9 @@ def run_once() -> dict[str, Any]:
         t1 = time.perf_counter()
         podcast_build.render_artifacts(episode_dir, package)
         t2 = time.perf_counter()
-        validate_rc = podcast_build.validate_artifacts(episode_dir)
+        # Keep --json machine-readable even when the validators print a summary.
+        with contextlib.redirect_stdout(io.StringIO()):
+            validate_rc = podcast_build.validate_artifacts(episode_dir)
         t3 = time.perf_counter()
 
         final_dir = episode_dir / "final"

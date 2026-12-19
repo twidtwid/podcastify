@@ -35,6 +35,31 @@ Precedence: CLI flag > env var > constant default.
 from __future__ import annotations
 
 import os
+from pathlib import Path
+
+
+def skill_roots() -> tuple[Path, ...]:
+    home = Path.home()
+    return tuple(home / root for root in (
+        ".agents/skills", ".claude/skills", ".codex/skills", ".gemini/config/skills",
+    ))
+
+
+def resolve_render_as_html(explicit: Path | None = None) -> Path:
+    """Locate the delegated renderer for installed skills and sibling checkouts."""
+    skill = Path(__file__).resolve().parents[1]
+    override = os.environ.get("RENDER_AS_HTML_DIR", "").strip()
+    candidates = [explicit, Path(override) if override else None]
+    candidates.extend(root / "render-as-html" for root in (*skill_roots(), skill.parent, skill.parent.parent))
+    for candidate in candidates:
+        if candidate is not None:
+            path = candidate.expanduser()
+            if (path / "bin" / "render-podcast").is_file():
+                return path.resolve()
+    raise RuntimeError(
+        "render-as-html is required. Set RENDER_AS_HTML_DIR to its checkout or install it with:\n"
+        "git clone https://github.com/twidtwid/render-as-html ~/.agents/skills/render-as-html"
+    )
 
 
 def _env_str(key: str, default: str) -> str:
