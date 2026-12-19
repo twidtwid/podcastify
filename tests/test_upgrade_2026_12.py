@@ -1,10 +1,13 @@
 """Behaviours added or fixed in the 2026-12 upgrade. One test per behaviour."""
 from __future__ import annotations
 
+import base64
 import importlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,7 +16,6 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "podcast-transformer" / "scripts"
-ASSETS_DIR = REPO_ROOT / "podcast-transformer" / "assets" / "podcast-html"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
@@ -173,6 +175,31 @@ class ChapterTimeTests(unittest.TestCase):
 
 
 class SidecarAndIndexTests(unittest.TestCase):
+    def test_index_runs_as_a_single_file_and_preserves_previous_output_on_failure(self):
+        index = load("build_index")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            script = root / "build_index.py"
+            shutil.copyfile(SCRIPTS_DIR / script.name, script)
+            final = root / "episode #1/final"
+            final.mkdir(parents=True)
+            (final / "episode.package.json").write_text(json.dumps({
+                "episode": {"title": "A & B <story> {{COUNT}}", "hosts": ["A"]},
+            }))
+            subprocess.run([sys.executable, "-I", script, root], check=True)
+            page = root / "index.html"
+            before = page.read_text()
+            for marker in ('<link rel="icon" href="data:,">', 'prefers-color-scheme: dark',
+                           'A &amp; B &lt;story&gt; {{COUNT}}', 'episode%20%231/final/annotated-transcript.html',
+                           'episode%20%231/final/podcast-at-a-glance.html', '--paper: #faf6ef', ':focus-visible'):
+                self.assertIn(marker, before)
+            self.assertNotIn("{{CSS}}", before)
+            with mock.patch.object(index.os, "replace", side_effect=OSError("swap failed")):
+                with self.assertRaises(OSError):
+                    index.build_index(root)
+            self.assertEqual(page.read_text(), before)
+            self.assertEqual(list(root.glob("*.tmp")), [])
+
     def test_sidecar_never_records_an_absolute_input_path(self) -> None:
         sidecar = load("sidecar")
         with tempfile.TemporaryDirectory() as tmp:
@@ -203,10 +230,54 @@ class IlloSlotTests(unittest.TestCase):
         self.assertTrue(illo["src"].startswith("data:image/jpeg;base64,"))
         self.assertEqual(illo["caption"], "A caption")
 
-    def test_page_script_only_links_http_urls_and_renders_the_illo(self) -> None:
-        script = (ASSETS_DIR / "artifact.js").read_text(encoding="utf-8")
-        self.assertIn("const safeUrl", script)
-        self.assertIn("illo-hero", script)
+    def test_illo_script_override_and_skill_locations(self):
+        add = load("add_illo")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with mock.patch.dict(os.environ, HOME=tmp, ILLO_SCRIPT=str(root / "engine.py")):
+                for host in (".gemini/config", ".codex", ".claude", ".agents"):
+                    engine = root / host / "skills/illo/scripts/illo.py"
+                    engine.parent.mkdir(parents=True)
+                    engine.touch()
+                    self.assertEqual(add.resolve_illo_script(), engine.resolve())
+                (root / "engine.py").touch()
+                self.assertEqual(add.resolve_illo_script(), (root / "engine.py").resolve())
+
+    def test_delegated_hero_updates_both_islands_without_bloating_the_package(self):
+        build = load("podcast_build")
+        harness = load("perf_harness")
+        with tempfile.TemporaryDirectory() as tmp:
+            ep = harness.write_lenny_fixture(Path(tmp))
+            source, final = ep / "source", ep / "final"
+            image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            (source / "hero.png").write_bytes(base64.b64decode(image))
+            (source / "illo.json").write_text(json.dumps({
+                "file": "hero.png", "caption": "A <figure> & its author", "credit": "illo",
+            }))
+            package = build.build_package(ep)
+            package["episode"]["episode_url"] = "javascript:void(0)"
+            build.write_json(final / "episode.package.json", package)
+            (final / "annotated-transcript.html").write_text("stale")
+            env = dict(os.environ, OG_CARD_CHROME=str(ep / "no-browser"), TMPDIR=str(ep))
+            subprocess.run([sys.executable, SCRIPTS_DIR / "podcast_build.py", "render", ep,
+                            "--only", "glance"], check=True, env=env)
+            self.assertEqual(build.validate_artifacts(ep), 0)
+            self.assertEqual(json.loads((final / "episode.package.json").read_text()), package)
+            self.assertFalse(list(ep.glob("podcast-render-*")))
+            briefing = (final / "podcast-at-a-glance.html").read_text()
+            transcript = (final / "annotated-transcript.html").read_text()
+            self.assertIn('<figure class="card hero-illo">', briefing)
+            self.assertIn("A &lt;figure&gt; &amp; its author", briefing)
+            self.assertNotIn('<figure class="card hero-illo">', transcript)
+            for page in [briefing, transcript]:
+                self.assertNotIn('href="javascript:', page)
+                island = json.loads(build.EPISODE_DATA.search(page)[1])
+                self.assertEqual(island, dict(package, illo=build.load_illo(ep)))
+            subprocess.run([sys.executable, SCRIPTS_DIR / "add_illo.py", ep, "--remove"],
+                           check=True, env=env)
+            for page in [final / "podcast-at-a-glance.html", final / "annotated-transcript.html"]:
+                self.assertNotIn(image, page.read_text())
+                self.assertEqual(json.loads(build.EPISODE_DATA.search(page.read_text())[1]), package)
 
 
 if __name__ == "__main__":

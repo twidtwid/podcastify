@@ -40,9 +40,7 @@ with NO hand-editing.
    Bakes `/Users/<user>/...` into package + both HTML pages → leaks on publish.
    **Fix:** store the basename (slug) only, not the absolute path.
 
-6. **Briefing lacks a graphic/chart** — `assets/podcast-html/artifact.js:renderGlance`
-   (enhancement) Add a small inline-SVG theme/topic chart to the briefing so it meets
-   the HTML-native bar. Lower priority than 1-5; may land as a follow-up commit.
+6. **Briefing lacks a graphic/chart** — *(superseded in v2.0.0: episode HTML rendering moved to `render-as-html/bin/render-podcast`, and hero illustrations are attached via `add_illo.py`)*
 
 ## Verification gates
 - Unit: `pytest tests/ -q` stays green; add/extend tests for #1 (precedence) and #3/#4

@@ -1,6 +1,8 @@
 # Design Principles
 
-The rules that shape the briefing and transcript artifacts. Each rule exists because the first draft violated it and the result was unusable. Keep these rules durable across episodes — an LLM run that ignores them will produce content the user will throw away.
+The rules that shape the briefing and the transcript. Each rule exists because an early draft broke it and the result was unusable. Keep them across episodes: a model run that ignores them produces content the reader throws away.
+
+Two repositories share these rules. **podcastify owns the content rules** (what the notes say, which entities appear, how chapters anchor) and checks them with `notes_lint.py` and the build validators. **[render-as-html](https://github.com/twidtwid/render-as-html) owns the visual rules** (layout, type, color, navigation) in its `podcast` shape, and checks the HTML with `scripts/lint-artifact.mjs`. The visual rules are listed here so that nobody asks the renderer, or the package, for something that breaks them. See [html-artifacts.md](html-artifacts.md) for the handoff.
 
 ## Content vs. metadata
 
@@ -61,6 +63,8 @@ The topbar's folder tabs are the durable navigation. Rules:
 
 The metaphor is a physical manila folder stack. Inverting active/inactive (line under active, no line under inactive) breaks the metaphor.
 
+The tabs are real links between two files. Keep `podcast-at-a-glance.html` and `annotated-transcript.html` in one directory, or the tabs break.
+
 ## External links open in new windows
 
 Any `<a>` whose `href` is `http(s)://...` opens with `target="_blank" rel="noopener noreferrer"`. The briefing is a reference page; users come back to it. Internal anchors and relative URLs (Briefing ↔ Transcript) stay in the same window.
@@ -79,25 +83,24 @@ Each chapter must anchor to a distinct turn, in order. Two chapters cannot share
 
 ## Whitespace and typography do the work
 
-Default to:
-- Single serif body face (Charter, Iowan Old Style, Palatino, Georgia)
-- Single sans face for chrome (system-ui)
+The renderer's defaults, from render-as-html's design tokens:
+- One serif body face and one sans face for chrome, both from the system. No web fonts.
 - Generous line-height (1.5–1.7)
 - Real horizontal rules between sections, not box borders
-- Cream background (`#faf6ef`), ink text (`#1a1815`), one accent color
+- A cream page with ink text and one accent color in the light theme, and a matching dark theme. The reader picks Auto, Light or Dark.
 
-If you find yourself adding a third font, a fourth accent color, or a fifth card style, stop. The page reads better with less.
+If a request needs a third font, a fourth accent color or a fifth card style, stop. The page reads better with less.
 
 ## Programmatic guards
 
-`scripts/podcast_build.py validate` and `scripts/notes_lint.py` check for known slop patterns. If you add a new visual rule, add a check so the next regression fails the build.
+A rule with no check gets broken. When you add a rule, add the check in the repository that owns it.
 
-Banned strings currently flagged in rendered HTML:
-- `Copy turn`, `audio navigation`, `overflow: auto`, `max-height: 360px` (old patterns we explicitly removed)
-- `TOPIC LENSES`, `Conversation arc`, `AT A GLANCE` followed by a stat-tile structure, `Who's talking`, `Topic Lenses` (slop patterns we removed)
+Content checks, in this repository (`scripts/notes_lint.py`), flag these patterns in `episode.notes.json`:
+- A claim topic that is one word, or fewer than 3 words
+- A claim body that is identical to its topic, or contained in it
+- A takeaway shorter than 8 words
+- `built_for` text with phrases like "use the inspector" (it refers to page furniture the reader cannot see)
 
-Banned content patterns flagged in `notes.json`:
-- Claim topic that is one word or fewer than 3 words
-- Claim body that is byte-identical to (or a substring of) the topic
-- Takeaway that's shorter than 8 words
-- `built_for` text that includes phrases like "use the inspector" (references internal UI that the reader cannot see)
+`sidecar.py validate --strict`, `transcript_lint.py` and `podcast_build.py validate` check the sidecar, the transcript and the package.
+
+HTML checks, in render-as-html (`scripts/lint-artifact.mjs`), run on both pages at the end of every build. They cover self-containment (no external requests), metadata, anchors, accessibility basics and the shape's required features. A lint failure fails the build. Fix the data here or the page there; do not switch the check off.

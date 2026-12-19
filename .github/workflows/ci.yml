@@ -1,0 +1,42 @@
+name: ci
+on:
+  push:
+    branches: [public-main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: podcastify
+    env:
+      RENDER_AS_HTML_DIR: ${{ github.workspace }}/render-as-html
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: podcastify
+          persist-credentials: false
+      # Keep both repositories inside the workspace, as siblings.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: twidtwid/render-as-html
+          ref: 9472e9d81a6fed72e4cc7f88c45ee0eda1ce2d95 # main (v3.0.0 + hero-illo + 1-speaker lint)
+          path: render-as-html
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          version: "0.14.0"
+          python-version: "3.12"
+      - name: Test pipeline and renderer integration
+        run: uv run --isolated --python 3.12 --with-requirements requirements-dev.txt python -m pytest tests/ -q
+      - name: Check generated LLM docs
+        run: uv run --isolated --python 3.12 python podcast-transformer/scripts/sync_docs.py --check

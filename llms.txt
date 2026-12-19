@@ -1,0 +1,55 @@
+# podcastify
+
+> Agent skill `podcastextract` (v2.0.0). It turns a podcast episode URL or transcript file into `episode.package.json`, then hands that package to the required sibling skill render-as-html, which renders a briefing page, an annotated transcript page and a social card. Local models through Ollama by default. Python standard library only.
+
+Agents running the skill should read `SKILL.md` first. Agents changing this repository should read `AGENTS.md`. podcastify delegates all episode HTML to render-as-html (`podcast_build.py` calls `bin/render-podcast`, `bin/og-card.mjs` and `scripts/lint-artifact.mjs`; only `build_index.py` writes the small library `index.html`). There is no Anthropic model backend. Every raw link in this file returns plain text or JSON.
+
+## Core Entry Points
+
+- [SKILL.md](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/SKILL.md): The runtime contract. Triggers, input formats, prerequisites, the pipeline step table, the quality bar, recovery steps and configuration.
+- [AGENTS.md](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/AGENTS.md): Rules for agents that change this repository. Repo map, the render-as-html boundary, single sources of truth, test commands, invariants and privacy rules.
+- [README.md](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/README.md): Human overview. Install paths for each agent, requirements, usage, supported publishers and environment variables.
+- [llms-full.txt](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/llms-full.txt): SKILL.md, AGENTS.md, README.md and every reference doc in one Markdown file, for a single fetch.
+
+## Required Dependency: render-as-html
+
+podcastify stops if render-as-html is not installed. It uses `RENDER_AS_HTML_DIR` when set, then the first of `~/.agents/skills/render-as-html`, `~/.claude/skills/render-as-html`, `~/.codex/skills/render-as-html` and `~/.gemini/config/skills/render-as-html`, then a `render-as-html` directory beside this checkout.
+
+- [render-as-html repository](https://github.com/twidtwid/render-as-html): Source for the renderer. Clone it beside this skill.
+- [render-as-html llms.txt](https://twidtwid.github.io/render-as-html/llms.txt): Map of the renderer's own docs and contracts.
+- [podcast shape contract](https://twidtwid.github.io/render-as-html/references/shapes/podcast.md): Layout contract for the two pages and the package fields the renderer reads.
+- [podcast public allow-list](https://twidtwid.github.io/render-as-html/contracts/podcast-public.json): Package fields that `bin/render-podcast --public` keeps.
+
+## Provider Manifests (12)
+
+One JSON file per supported host. `url_ingest.py` matches an episode URL to a manifest by domain.
+
+- [99pi](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/99pi.json): 99% Invisible (host Roman Mars). Domains: `99percentinvisible.org`. Transcript: kind `direct_transcript_link`, episode page that links to a transcript page.
+- [apple_podcasts](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/apple_podcasts.json): Any show on this host. Domains: `podcasts.apple.com`. Transcript: kind `apple_podcasts`, Apple Podcasts episode URL, routed to the episode's real host.
+- [conversations_with_tyler](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/conversations_with_tyler.json): Conversations with Tyler (host Tyler Cowen). Domains: `conversationswithtyler.com`. Transcript: kind `article_with_transcript`, episode page with the transcript inline.
+- [dwarkesh](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/dwarkesh.json): Dwarkesh Podcast (host Dwarkesh Patel). Domains: `www.dwarkesh.com`, `dwarkesh.com`. Transcript: kind `substack`, Substack post with the publisher's transcript.
+- [foundmyfitness](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/foundmyfitness.json): FoundMyFitness (host Rhonda Patrick). Domains: `www.foundmyfitness.com`. Transcript: kind `article_with_transcript`, episode page with the transcript inline.
+- [ground_truths](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/ground_truths.json): Ground Truths (host Eric Topol). Domains: `erictopol.substack.com`. Transcript: kind `substack`, Substack post with the publisher's transcript.
+- [lenny_substack](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/lenny_substack.json): Lenny's Podcast: Product | Career | Growth (host Lenny Rachitsky). Domains: `www.lennysnewsletter.com`. Transcript: kind `substack`, Substack post with the publisher's transcript.
+- [nbim](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/nbim.json): In Good Company (host Nicolai Tangen). Domains: `www.nbim.no`, `nbim.no`. Transcript: kind `article_youtube_captions`, article page for metadata, YouTube auto-captions for the transcript.
+- [new_yorker](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/new_yorker.json): The New Yorker Radio Hour (host David Remnick). Domains: `www.newyorker.com`. Transcript: kind `direct_transcript_link`, episode page that links to a transcript page.
+- [omny](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/omny.json): Any show on this host. Domains: `omny.fm`, `www.omny.fm`. Transcript: kind `omny`, Omny clip with the publisher's speaker turns and timestamps.
+- [tim_blog](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/tim_blog.json): The Tim Ferriss Show (host Tim Ferriss). Domains: `tim.blog`. Transcript: kind `direct_transcript_link`, episode page that links to a transcript page.
+- [youtube](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/providers/youtube.json): Any show on this host. Domains: `youtube.com`, `www.youtube.com`, `m.youtube.com`, `youtu.be`. Transcript: kind `youtube_captions`, YouTube auto-captions through yt-dlp.
+
+## Reference Schemas
+
+- [design-principles.md](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/references/design-principles.md): Content rules this pipeline enforces and the visual rules the renderer follows.
+- [html-artifacts.md](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/references/html-artifacts.md): The render-as-html handoff: who owns what, the package fields the renderer reads, and the files that come back.
+- [notes-schema.md](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/references/notes-schema.md): Schema for `episode.notes.json`: bottom line, takeaways and claims.
+- [sidecar-schema.md](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/references/sidecar-schema.md): Schema for `metadata.sidecar.json`: audit trail, chapters, terminology and uncertain spans.
+- [transcript-verification.md](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/references/transcript-verification.md): How a transcript is checked and how unclear passages are recorded.
+- [terminology_library.json](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/references/terminology_library.json): Entities seen in earlier episodes, with category, notes and URL. Built by `build_terminology_library.py`.
+
+## Optional
+
+- [CHANGELOG.md](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/CHANGELOG.md): Release notes, newest first.
+- [pipeline_config.py](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/scripts/pipeline_config.py): Every environment variable and its default, in code.
+- [extract_one.py](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/podcast-transformer/scripts/extract_one.py): The orchestrator. Read it for the exact step order and flags.
+- [requirements-audio.txt](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/requirements-audio.txt): Experimental raw-audio extras. Not used by the main pipeline.
+- [LICENSE](https://raw.githubusercontent.com/twidtwid/podcastify/public-main/LICENSE): MIT.

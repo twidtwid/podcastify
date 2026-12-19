@@ -1,16 +1,19 @@
 ---
 name: podcastextract
-description: Turn a podcast episode URL or resource text file into a self-contained research package — verified transcript, sidecar with chapters and entity terminology, and two rendered HTML artifacts (a briefing and an annotated transcript). Use when the user invokes "/podcastextract <url-or-path>", asks Codex to use the podcastextract skill on a podcast URL or file, drops a podcast resource file, or asks to "extract", "process", "build a briefing for", or "make HTML pages from" a podcast episode. Out of scope: transcribing raw audio (the user must supply a transcript or a publisher URL the pipeline can scrape), hand-authoring per-episode HTML (re-render via the pipeline), or publishing outputs to external services.
+version: 2.0.0
+description: Turn a podcast episode URL or resource text file into a self-contained research package — verified transcript, sidecar with chapters and entity terminology, and two rendered HTML artifacts (a briefing and an annotated transcript). Use when the user invokes "/podcastextract <url-or-path>", asks in words to use the podcastextract skill on a podcast URL or file, drops a podcast resource file, or asks to "extract", "process", "build a briefing for", or "make HTML pages from" a podcast episode. Requires the sibling skill render-as-html, which renders the pages. Out of scope: transcribing raw audio (the user must supply a transcript or a publisher URL the pipeline can scrape), hand-authoring per-episode HTML (re-render via the pipeline), or publishing outputs to external services.
 ---
 
 # podcastextract
 
-Turn one supported episode URL or resource text file into a research package the user can read in five minutes and reference forever. The HTML pages are the artifact — not a preview of a different canonical document. Runs fully local via Ollama by default; Ollama Cloud and OpenRouter are opt-in by model name. The scripts are stdlib-only Python and run from any working directory.
+Turn one supported episode URL or resource text file into a research package the user can read in five minutes and reference forever. The HTML pages are the artifact, not a preview of a different canonical document. Runs fully local via Ollama by default; Ollama Cloud and OpenRouter are opt-in by model name. The scripts are stdlib-only Python and run from any working directory.
+
+This skill works in any agent that reads `SKILL.md` skills (Claude Code, Codex, Cursor, OpenCode, Antigravity and others). It does the content work and writes `episode.package.json`. The sibling skill [render-as-html](https://github.com/twidtwid/render-as-html) renders the two pages, the hero illustration and the social card, and lints the HTML. **render-as-html is required.**
 
 ## When to invoke
 
-- User types `/podcastextract <url-or-path>` in Claude Code.
-- User asks Codex to use the `podcastextract` skill on a podcast URL or file path.
+- User types `/podcastextract <url-or-path>`.
+- User asks in words to use the `podcastextract` skill on a podcast URL or file path.
 - User drops a path to a `.txt` containing a canonical URL + show notes + chapter timeline and asks to extract / process / build / render.
 - User says "make a briefing for this podcast" / "build me HTML for the Eric Ries episode" / "run the podcast pipeline on this".
 
@@ -21,7 +24,7 @@ Do not invoke when:
 
 ## Input
 
-Preferred input is a supported publisher episode URL. 1.0 supports:
+Preferred input is a supported publisher episode URL:
 
 - Lenny's Newsletter/Substack
 - The New Yorker Radio Hour
@@ -51,14 +54,17 @@ Machine transcripts (Omny, unnamed Substack) arrive as `Speaker 1:` / `Speaker 2
 
 ## Prerequisites
 
-Every command below uses the skill's own directory, so it works from any working directory:
+Every command below uses the skill's own directory, so it works from any working directory. Set `PODCASTEXTRACT_DIR` to the directory this `SKILL.md` is in, or let the loop find it:
 
 ```bash
-SKILL_DIR="${PODCASTEXTRACT_DIR:-$HOME/.claude/skills/podcastextract}"   # Codex: ~/.codex/skills/podcastextract
+for d in "$PODCASTEXTRACT_DIR" ~/.agents/skills/podcastextract ~/.claude/skills/podcastextract \
+         ~/.codex/skills/podcastextract ~/.gemini/config/skills/podcastextract; do
+  [ -n "$d" ] && [ -f "$d/SKILL.md" ] && SKILL_DIR="$d" && break
+done
 PE="$SKILL_DIR/podcast-transformer/scripts"
 ```
 
-Run the scripts with Python 3.10 or newer: `uv run --python 3.12 --with pillow python "$PE/extract_one.py" …` (Pillow draws the social card) or plain `python3 "$PE/extract_one.py" …`. Output goes to `$SKILL_DIR/podcast-output/` unless `PODCAST_OUTPUT_ROOT` or `--out-root` says otherwise.
+Run the scripts with Python 3.10 or newer: `python3 "$PE/extract_one.py" …` or `uv run --python 3.12 python "$PE/extract_one.py" …`. Nothing needs to be installed with pip. Output goes to `$SKILL_DIR/podcast-output/` unless `PODCAST_OUTPUT_ROOT` or `--out-root` says otherwise.
 
 Before running, confirm:
 
@@ -68,7 +74,17 @@ Before running, confirm:
    ```
    If either is missing, ask the user to `ollama pull <model>` and try again, or run on Ollama Cloud (see Configuration). Don't try to install for them.
 
-2. **The input is usable**:
+2. **render-as-html is installed.** The build looks in `RENDER_AS_HTML_DIR` first, then `~/.agents/skills/render-as-html`, `~/.claude/skills/render-as-html`, `~/.codex/skills/render-as-html`, `~/.gemini/config/skills/render-as-html`, then a `render-as-html` directory beside this skill:
+   ```bash
+   for d in "$RENDER_AS_HTML_DIR" ~/.agents/skills/render-as-html ~/.claude/skills/render-as-html \
+            ~/.codex/skills/render-as-html ~/.gemini/config/skills/render-as-html \
+            "$SKILL_DIR/render-as-html" "$SKILL_DIR/../render-as-html"; do
+     [ -n "$d" ] && [ -f "$d/bin/render-podcast" ] && echo "render-as-html: $d" && break
+   done
+   ```
+   No output means it is missing. Ask the user to clone `https://github.com/twidtwid/render-as-html` beside this skill, or to set `RENDER_AS_HTML_DIR`. The pages need nothing more. The HTML lint needs Node.js 22 or newer; the social card needs Node.js and Chrome or Chromium. Without them the build skips that step and warns.
+
+3. **The input is usable**:
    - URLs must be from a supported publisher page.
    - Local resource files must exist at the path the user gave.
 
@@ -80,8 +96,9 @@ One episode directory at `podcast-output/<slug>/` containing:
 
 ```
 final/
-  podcast-at-a-glance.html       the briefing — thesis, takeaways, claims, entity inspector
-  annotated-transcript.html      the transcript — sticky chapter rail, in-text search
+  podcast-at-a-glance.html       the briefing: thesis, takeaways, claims, entity inspector
+  annotated-transcript.html      the transcript: chapter rail, in-text search, speaker filter
+  podcast-at-a-glance.og.png     the social card (1200×630)
   episode.package.json           single source of truth for both pages
   metadata.sidecar.json          audit trail + verified terminology
   transcript.verified.md         markdown transcript
@@ -95,12 +112,12 @@ The slug is derived automatically from the URL + guest name (e.g. `lenny-ries-in
 
 Every successful run must satisfy:
 
-- All 5 deliverables present in `final/`.
-- All four validators report no failures (warnings tolerated):
+- All 6 deliverables present in `final/`. A missing social card with a `WARN: OG card skipped` line means Node.js or Chrome is absent: report it, don't hide it.
+- All validators report no failures (warnings tolerated):
   - `sidecar.py validate --strict`
   - `transcript_lint.py`
   - `notes_lint.py`
-  - `podcast_build.py validate` (the banned-text guard for AI slop patterns)
+  - `podcast_build.py validate` (which also runs render-as-html's `scripts/lint-artifact.mjs` on both pages; skipped with a warning when Node.js is absent)
 - Any unclear transcript markers are either absent or matched by sidecar `verification.uncertain_spans` entries. Coverage is by marker text, not by count.
 - `episode.notes.json` has **8 claims** and **8 takeaways** (8±1 acceptable; under 6 means the draft model regressed — re-run).
 - Every chapter in the chapter rail anchors to a distinct turn, OR the duplicate-anchor warnings are accepted as "long-answer artifacts" (one Eric-Ries-style monologue covers 3+ chapters).
@@ -126,7 +143,7 @@ Every successful run must satisfy:
 | 10 | `populate_terminology.py`         | LLM    | Enumerate ~25-35 entities (people / orgs / books / concepts).         |
 | 11 | `merge_terminology_urls.py`, `enrich_terminology.py`, `resolve_terminology_urls.py` | code + LLM | Attach show-notes URLs, describe bare entries, then resolve entity links: Exa search scored for Wikipedia, official and profile pages (news headlines rejected), X handles from Wikidata, or from Firecrawl Alexandria when it matches the person by name and current employer (`FIRECRAWL_API_KEY`); no confirmed handle means no X link. One-line bios for people. All of it is optional: without `EXA_API_KEY` it falls back to Wikipedia exact-title for people only, and the build warns that links are thin. |
 | 12 | `generate_chapters.py`            | LLM    | Only when the publisher gave no chapters: 8-12 boundaries. Times come from the transcript's own timestamps when it has them. |
-| 13 | `podcast_build.py all`            | code   | Merge generated uncertainty spans, render both HTML files, regenerate library index, run all validators. |
+| 13 | `podcast_build.py all`            | code   | Merge generated uncertainty spans and write `episode.package.json`. Hand it to render-as-html: `bin/render-podcast` renders both pages and embeds the hero illo, `bin/og-card.mjs --inject` draws `podcast-at-a-glance.og.png` and adds the image tags to the briefing. Then run the validators, which include `scripts/lint-artifact.mjs` on both pages, and regenerate the library index. |
 
 Measured wall-clock, one 57-minute episode (11,700 words, Omny transcript, three speakers), Mac Studio, 2026-12-03:
 
@@ -147,7 +164,7 @@ What the agent does when invoked:
 2. **Run prerequisite checks** (see Prerequisites above). Stop with a specific fix if anything fails.
 3. **Run the pipeline:**
    ```bash
-   uv run --python 3.12 --with pillow python "$PE/extract_one.py" "$INPUT"
+   python3 "$PE/extract_one.py" "$INPUT"
    ```
 4. **Read the scorecard** from stderr (or `podcast-output/<slug>/working/_pipeline_metrics.jsonl` for the detailed split; `working/_llm_usage.jsonl` holds token counts and cost when a paid backend ran).
 5. **Validate the bar** (see The bar above). If any check fails, report which step failed and stop. Don't paper over it.
@@ -174,8 +191,9 @@ python3 "$PE/add_illo.py" <episode-dir> --remove
 ```
 
 - **Survives re-renders.** The image is saved as `source/illo-hero.jpg` with `source/illo.json`
-  (caption, credit). The renderer inlines it as a data-URI JPEG under the thesis card, so the
-  briefing stays one portable file and every later `podcast_build.py all` keeps it. Run the
+  (caption, credit). Each build passes it to render-as-html, which embeds it as a data-URI
+  image in the briefing and uses it on the social card. The briefing stays one portable file and
+  every later `podcast_build.py all` keeps the picture. Run the
   script again only to replace the picture. (A full pipeline re-run wipes the episode
   directory unless you pass `--keep-existing`.)
 - **Make the scene load-bearing and on-thesis** — the mascot *performs* the episode's core idea
@@ -183,12 +201,16 @@ python3 "$PE/add_illo.py" <episode-dir> --remove
   clipboard-manager stands disconnected outside).
 - **Pick a character that fits the episode.** Blot (illo's default ink-drop mascot) is the neutral
   pick for business/tech/general episodes; topic packs when they fit; **Cadence is the
-  fitness/health coach — only for wellness episodes.** Generation uses the free Codex backend.
+  fitness/health coach — only for wellness episodes.** When given `--prompt` or `--prompt-file`,
+  `add_illo.py` invokes the sibling `illo` skill's engine to generate the art; with `--image`, it
+  converts and attaches an existing file.
 
-### Publish the bundle (report-portal)
+### Publish the bundle (report-portal, optional)
+
+Only for users who have the separate `report-portal` skill. Set `RP` to its script:
 
 ```bash
-RP=~/.claude/skills/report-portal/bin/report-portal.py
+RP="<skills dir>/report-portal/bin/report-portal.py"
 "$RP" add <…/final> --symlink-dir <slug> --entry podcast-at-a-glance.html \
   --kind podcast --title "…" --overwrite
 # The portal server refuses any path through a symlink, so swap the link
@@ -197,7 +219,7 @@ unlink ~/Reports/<slug> && cp -R <…/final> ~/Reports/<slug>
 "$RP" publish <slug>      # only when a public link is wanted
 ```
 
-`add --symlink-dir … --entry …` registers the bundle (both tabs, `og-card.png` as the thumbnail),
+`add --symlink-dir … --entry …` registers the bundle (both tabs and the social card),
 but it leaves a symlink under `~/Reports/`, and the portal server answers 404 for symlinked
 directories. Replace the link with a real directory as shown. The copy does not follow later
 edits: after a re-render, copy `final/` again (and re-run `publish` to refresh a public copy).
@@ -217,12 +239,15 @@ Publishing a single file breaks the transcript cross-link.
 - **Direct HTTP misses rendered transcript content** → prefer a rendered-DOM fallback in this order: Chrome headless `--dump-dom`, local Playwright, Browserless `/smart-scrape` if `BROWSERLESS_TOKEN` is available, Browserless BrowserQL for selector or network-response capture, Firecrawl scrape if `FIRECRAWL_API_KEY` is available, Browser Use Cloud CDP if `BROWSER_USE_API_KEY` is available, then `browse-cli` for users who already have it configured.
 - **`browse-cli` returned <1000 bytes** → the user probably isn't signed into the publisher site in their default browser. Tell them to open the URL in Chrome and confirm the transcript loads, then retry.
 - **JSON parse error in a model output** → `draft_notes.extract_json` already attempts a repair for the common "missing `}` before `]`" case. If repair fails, the raw output is saved to `working/_*_draft_raw.txt` for inspection.
-- **Validator flags AI slop** → the renderer's banned-text guard fired (e.g. "TOPIC LENSES", "AT A GLANCE", "Built for", left-handle accent bars). Fix the renderer in `podcast-transformer/assets/podcast-html/`, don't suppress the check.
+- **"render-as-html not found"** → clone it beside this skill or set `RENDER_AS_HTML_DIR` (see Prerequisites). The package is already written; `podcast_build.py all <episode-dir>` finishes the run once the renderer is there.
+- **HTML lint fails** → `scripts/lint-artifact.mjs` in render-as-html names the rule. If the cause is the data (an empty field, a bad URL), fix the notes or sidecar and rebuild. If the cause is the page itself, fix it in render-as-html. Don't suppress the check.
+- **Social card missing (`WARN: OG card skipped`)** → `bin/og-card.mjs` needs Node.js and Chrome or Chromium. Install them, or set `OG_CARD_CHROME` to the browser binary, and rebuild.
 
 ## Anti-patterns
 
 - **Don't echo the transcript back through a `Write` call.** The user already has the bytes; URL ingest or local files should create `source/user-provided-transcript.txt`. Echoing a 100KB transcript through tool input takes minutes and bloats the conversation.
-- **Don't hand-author per-episode HTML.** The renderer is one file. Update assets in `podcast-transformer/assets/podcast-html/` and re-run.
+- **Don't hand-author per-episode HTML.** The pages come from render-as-html's `podcast` shape. Change the renderer there and re-run.
+- **Don't add a renderer back into this repository.** No templates, CSS, page JavaScript or image drawing here. This skill ends at `episode.package.json`.
 - **Don't second-guess user-provided inputs.** A user transcript means skip transcription. User-supplied speaker names mean don't re-verify against voice characteristics. User `episode.notes.json` means trust its claims.
 - **⛔ Never fail over to the Anthropic API.** This pipeline is deliberately local/free and has no Anthropic backend (the old `--draft-backend api` flag was removed in 2026-12). When a local model fails, swap the *model* (or use **Ollama Cloud**, e.g. `gemma4:31b-cloud`). Do not even ask; cloud-Ollama is the sanctioned recovery.
 - **Don't extend the pipeline in-loop.** New behavior belongs in a new script wired into `extract_one.py`, not in inline shell commands the user has to repeat next time.
@@ -240,6 +265,7 @@ Defaults work out of the box. Every knob is an environment variable.
 | `PODCAST_OLLAMA_KEEP_ALIVE` | `30m`                    | How long Ollama keeps a model loaded after a call. |
 | `PODCAST_SEQUENTIAL`     | unset                       | `1` = run the three chains one after another (same as `--sequential`). |
 | `PODCAST_OUTPUT_ROOT`    | `<skill dir>/podcast-output` | Where episode packages and the library index go.  |
+| `RENDER_AS_HTML_DIR`     | auto-discovered             | Path to the render-as-html checkout. Checked before the skills directories. |
 | `EXA_API_KEY`            | unset                       | Optional. Richer entity links and bios. When set, the build fails below 75% link coverage (a broken lookup). Never write it into a file in this repo. |
 | `FIRECRAWL_API_KEY`      | unset                       | Optional. Confirmed X handles for people via Alexandria (name + current employer). |
 | `OPENROUTER_API_KEY`     | unset                       | Read only when a model name starts with `openrouter:`. Never write it into a file in this repo. |
@@ -275,5 +301,7 @@ Use OpenRouter only when the user asks for it or already runs with these variabl
 
 - `podcast-transformer/scripts/` — every step in the pipeline as a standalone script
 - `podcast-transformer/scripts/pipeline_config.py` — config knobs in one file
-- `podcast-transformer/assets/podcast-html/` — shared CSS, JS, and the two HTML templates
-- `podcast-transformer/references/` — design principles, schema contracts, verification workflow
+- `podcast-transformer/providers/` — one JSON manifest per supported host
+- `podcast-transformer/references/` — design principles, schema contracts, the render-as-html handoff, verification workflow
+- `AGENTS.md` — rules for changing this repository; `llms.txt` and `llms-full.txt` — generated maps for LLMs (`scripts/sync_docs.py`)
+- render-as-html: `bin/render-podcast`, `bin/og-card.mjs`, `scripts/lint-artifact.mjs`, `references/shapes/podcast.md` — everything about the pages themselves
