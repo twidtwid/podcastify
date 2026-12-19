@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: twidtwid/render-as-html
-          ref: e83ac4176e9c457484523d8169bc6dc73479e235 # main (v3.0.0 + hero-illo)
+          ref: 9472e9d81a6fed72e4cc7f88c45ee0eda1ce2d95 # main (v3.0.0 + hero-illo + 1-speaker lint)
           path: render-as-html
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce

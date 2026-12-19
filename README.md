@@ -76,7 +76,7 @@ If your agent reads its own directory, use that path for both clones:
 
 ### Requirements
 
-- **Python 3.10 or newer.** The pipeline uses the standard library only. There is nothing to `pip install`.
+- **Python 3.10 or newer.** The core pipeline uses the standard library only (no `pip install` required; `add_illo.py --image` uses `sips` on macOS or optional `pillow` on Linux).
 - **[Ollama](https://ollama.com)** with two models pulled (about 30 GB combined):
   ```bash
   brew install ollama && ollama serve     # leave running in a separate terminal

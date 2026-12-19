@@ -7,11 +7,13 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import textwrap
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +36,7 @@ def read_json(path: Path) -> dict[str, Any]:
 
 def write_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else 0o644
     tmp = tempfile.NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
     )
@@ -41,6 +44,7 @@ def write_json(path: Path, value: dict[str, Any]) -> None:
         with tmp:
             json.dump(value, tmp, ensure_ascii=False, indent=2)
             tmp.write("\n")
+        os.chmod(tmp.name, mode)
         os.replace(tmp.name, path)
     finally:
         Path(tmp.name).unlink(missing_ok=True)
@@ -487,8 +491,10 @@ def load_illo(episode_dir: Path) -> dict[str, str] | None:
 
 
 def _render_card(rah: Path, briefing: Path) -> None:
+    stale_card = briefing.with_name(f"{briefing.stem}.og.png")
     node = shutil.which("node")
     if not node:
+        stale_card.unlink(missing_ok=True)
         print("WARN: OG card skipped (Node.js is unavailable)", file=sys.stderr)
         return
     # The sibling CLI owns Chrome discovery (including OG_CARD_CHROME).
@@ -498,19 +504,27 @@ def _render_card(rah: Path, briefing: Path) -> None:
             capture_output=True, text=True, timeout=90,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
+        stale_card.unlink(missing_ok=True)
         print(f"WARN: OG card skipped ({exc})", file=sys.stderr)
         return
     if result.returncode:
+        stale_card.unlink(missing_ok=True)
         reason = result.stderr.strip().splitlines()
         print(f"WARN: OG card skipped ({reason[0] if reason else result.returncode})", file=sys.stderr)
 
 
 def render_artifacts(episode_dir: Path, package: dict[str, Any], only: str = "all") -> None:
     """Accept legacy --only values, but always render a matching pair."""
+    if only != "all":
+        print(
+            f"NOTE: --only {only} is deprecated; rendering both briefing and transcript to keep the pair in sync.",
+            file=sys.stderr,
+        )
     final_dir = episode_dir / "final"
     package_path = final_dir / "episode.package.json"
-    if "illo" in package:
-        package = {k: v for k, v in package.items() if k != "illo"}
+    package = {k: v for k, v in package.items() if k != "illo"}
+    if isinstance(package.get("episode_dir"), str) and package["episode_dir"]:
+        package["episode_dir"] = Path(package["episode_dir"]).name
     write_json(package_path, package)
     write_verified_transcript(package, final_dir)
     rah = resolve_render_as_html()
@@ -648,6 +662,95 @@ def _lint_pair(final_dir: Path, failures: list[str], warnings: list[str]) -> Non
         failures.append(f"render-as-html lint failed (exit {lint.returncode})\n{lint.stdout}{lint.stderr}")
 
 
+PROSE_CONTAINER_CLASSES = frozenset({
+    "brand",
+    "episode-hero",
+    "thesis-quote",
+    "hero-illo",
+    "takeaway-tile",
+    "claim-card",
+    "term-row",
+    "chapter-break",
+    "ch-title",
+    "turn",
+    "sr-only",
+    "role",
+    "name",
+    "next-note",
+})
+VOID_HTML_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input",
+    "link", "meta", "param", "source", "track", "wbr",
+})
+
+
+class _ChromeInspector(HTMLParser):
+    """Collect page chrome text/CSS/JS while skipping rendered episode prose."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.has_tab_role = False
+        self.chrome_chunks: list[str] = []
+        self._stack: list[tuple[str, bool, bool]] = []  # (tag, is_prose, is_button)
+        self._prose_depth = 0
+        self._button_depth = 0
+        self._in_episode_data = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag_l = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        role = attr_map.get("role", "").strip().lower()
+        if role in ("tab", "tablist") or "aria-selected" in attr_map:
+            self.has_tab_role = True
+        style_attr = attr_map.get("style", "")
+        if style_attr:
+            self.chrome_chunks.append(style_attr)
+        if tag_l == "script" and attr_map.get("id") == "episode-data":
+            self._in_episode_data = True
+            return
+        if tag_l in VOID_HTML_TAGS:
+            return
+        classes = set(attr_map.get("class", "").split())
+        is_prose = tag_l == "title" or bool(classes & PROSE_CONTAINER_CLASSES)
+        is_button = tag_l == "button"
+        self._stack.append((tag_l, is_prose, is_button))
+        if is_prose:
+            self._prose_depth += 1
+        if is_button:
+            self._button_depth += 1
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+
+    def handle_endtag(self, tag: str) -> None:
+        tag_l = tag.lower()
+        if tag_l == "script" and self._in_episode_data:
+            self._in_episode_data = False
+            return
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == tag_l:
+                for _, is_prose, is_button in self._stack[idx:]:
+                    if is_prose:
+                        self._prose_depth -= 1
+                    if is_button:
+                        self._button_depth -= 1
+                del self._stack[idx:]
+                break
+
+    def handle_data(self, data: str) -> None:
+        if self._in_episode_data:
+            return
+        if self._prose_depth == 0 or self._button_depth > 0:
+            self.chrome_chunks.append(data)
+
+
+def _inspect_chrome(html_text: str) -> tuple[bool, str]:
+    inspector = _ChromeInspector()
+    inspector.feed(html_text)
+    inspector.close()
+    return inspector.has_tab_role, "\n".join(inspector.chrome_chunks)
+
+
 def validate_artifacts(episode_dir: Path) -> int:
     final_dir = episode_dir / "final"
     failures: list[str] = []
@@ -707,15 +810,16 @@ def validate_artifacts(episode_dir: Path) -> int:
             except ValueError as exc:
                 failures.append(f"{name} invalid episode-data: {exc}")
 
-        # Never interpret quoted transcript content as page markup or navigation.
+        # Never interpret quoted transcript or episode prose as page chrome or ARIA navigation.
         visible = EPISODE_DATA.sub("", text)
+        has_tab_role, chrome_text = _inspect_chrome(text)
         if not re.search(r"""<html\b[^>]*\sdata-shape=["']podcast["']""", visible, re.I):
             failures.append(f'{name} missing data-shape="podcast"')
         if not re.search(r"""<link\b[^>]*\brel=["']icon["'][^>]*\bhref=["']data:,["']""", visible, re.I):
             failures.append(f"{name} missing blank data favicon")
-        if any(rx.search(visible) for rx in EXTERNAL_RESOURCE_RES):
+        if EXTERNAL_RESOURCE_RES[0].search(visible) or EXTERNAL_RESOURCE_RES[1].search(chrome_text):
             failures.append(f"{name} contains external resource reference")
-        if re.search(r"""\brole=["']tab(?:list)?["']|\baria-selected=""", visible, re.I):
+        if has_tab_role:
             failures.append(f"{name} uses ARIA tab roles for folder navigation")
         if not re.search(r"""<a\b[^>]*\bfolder-tab\b[^>]*aria-current=["']page["']""", visible, re.I):
             failures.append(f"{name} folder tabs missing aria-current on active page")
@@ -728,7 +832,7 @@ def validate_artifacts(episode_dir: Path) -> int:
             if f'class="{marker}"' not in visible and f'id="{marker}"' not in visible:
                 failures.append(f"{name} missing required primitive marker: {marker}")
         for banned in BANNED_RENDER_PATTERNS:
-            if banned in visible:
+            if banned in chrome_text:
                 failures.append(f"banned slop pattern found in {name}: {banned!r}")
 
     if len(islands) == 2:

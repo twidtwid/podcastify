@@ -398,6 +398,58 @@ class JsonExportTests(unittest.TestCase):
             self.assertIn('name="og-card-source" content="sha256:', html)
             self.assertEqual(build.validate_artifacts(ep), 0)
 
+            # A subsequent render where OG capture is skipped must clear the stale card.
+            with mock.patch.dict(os.environ, OG_CARD_CHROME=str(ep / "absent")):
+                build.render_artifacts(ep, build.build_package(ep))
+            self.assertFalse(card.exists())
+
+    def test_prose_with_banned_words_or_aria_text_and_solo_episode_pass_validation(self) -> None:
+        build = load_podcast_build()
+        with tempfile.TemporaryDirectory() as tmp:
+            ep = Path(tmp) / "solo-ep"
+            self._write_minimal_episode(ep)
+            pkg = build.build_package(ep)
+            # Solo episode: one speaker only + prose quoting CSS/ARIA/banned labels.
+            pkg["episode"]["title"] = "Built for speed: CSS overflow: auto"
+            pkg["episode"]["guests"] = []
+            for turn in pkg["turns"]:
+                turn["speaker"] = "Solo Host"
+            pkg["turns"][0]["text"] = (
+                'We fixed the bug where overflow: auto broke layout, and discussed Built for speed '
+                'plus role="tab" and aria-selected= in ARIA.'
+            )
+            pkg["takeaways"] = [{"takeaway": "Built for resilience even when overflow: auto appears."}]
+            pkg["claims"] = [{"topic": "Layout", "claim": "Built for modern CSS.", "evidence": "overflow: auto"}]
+
+            build.render_artifacts(ep, pkg)
+            self.assertEqual(build.validate_artifacts(ep), 0)
+
+            # Real chrome regressions (style rule or button label) must still fail.
+            transcript = ep / "final/annotated-transcript.html"
+            original = transcript.read_text(encoding="utf-8")
+            transcript.write_text(original.replace("</style>", "\n.bad { overflow: auto; }\n</style>", 1), encoding="utf-8")
+            self.assertEqual(build.validate_artifacts(ep), 1)
+            transcript.write_text(original.replace("</body>", "<button>Copy turn</button></body>", 1), encoding="utf-8")
+            self.assertEqual(build.validate_artifacts(ep), 1)
+
+    def test_render_normalizes_legacy_episode_dir_and_preserves_file_mode(self) -> None:
+        build = load_podcast_build()
+        with tempfile.TemporaryDirectory() as tmp:
+            ep = Path(tmp) / "legacy-ep"
+            self._write_minimal_episode(ep)
+            pkg = build.build_package(ep)
+            pkg["episode_dir"] = "/" + "Users/someone/private/legacy-ep"
+            pkg_path = ep / "final/episode.package.json"
+            pkg_path.parent.mkdir(parents=True, exist_ok=True)
+            pkg_path.write_text(json.dumps(pkg), encoding="utf-8")
+            pkg_path.chmod(0o644)
+
+            build.render_artifacts(ep, build.read_json(pkg_path))
+
+            saved = json.loads(pkg_path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["episode_dir"], "legacy-ep")
+            self.assertEqual(pkg_path.stat().st_mode & 0o777, 0o644)
+
 
 if __name__ == "__main__":
     unittest.main()

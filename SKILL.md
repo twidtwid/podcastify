@@ -77,8 +77,9 @@ Before running, confirm:
 2. **render-as-html is installed.** The build looks in `RENDER_AS_HTML_DIR` first, then `~/.agents/skills/render-as-html`, `~/.claude/skills/render-as-html`, `~/.codex/skills/render-as-html`, `~/.gemini/config/skills/render-as-html`, then a `render-as-html` directory beside this skill:
    ```bash
    for d in "$RENDER_AS_HTML_DIR" ~/.agents/skills/render-as-html ~/.claude/skills/render-as-html \
-            ~/.codex/skills/render-as-html ~/.gemini/config/skills/render-as-html; do
-     [ -n "$d" ] && [ -x "$d/bin/render-podcast" ] && echo "render-as-html: $d" && break
+            ~/.codex/skills/render-as-html ~/.gemini/config/skills/render-as-html \
+            "$SKILL_DIR/render-as-html" "$SKILL_DIR/../render-as-html"; do
+     [ -n "$d" ] && [ -f "$d/bin/render-podcast" ] && echo "render-as-html: $d" && break
    done
    ```
    No output means it is missing. Ask the user to clone `https://github.com/twidtwid/render-as-html` beside this skill, or to set `RENDER_AS_HTML_DIR`. The pages need nothing more. The HTML lint needs Node.js 22 or newer; the social card needs Node.js and Chrome or Chromium. Without them the build skips that step and warns.
@@ -112,12 +113,11 @@ The slug is derived automatically from the URL + guest name (e.g. `lenny-ries-in
 Every successful run must satisfy:
 
 - All 6 deliverables present in `final/`. A missing social card with a `WARN: OG card skipped` line means Node.js or Chrome is absent: report it, don't hide it.
-- All four validators report no failures (warnings tolerated):
+- All validators report no failures (warnings tolerated):
   - `sidecar.py validate --strict`
   - `transcript_lint.py`
   - `notes_lint.py`
-  - `podcast_build.py validate`
-  - render-as-html's `scripts/lint-artifact.mjs` on both pages (run inside `podcast_build.py validate`; skipped with a warning when Node.js is absent)
+  - `podcast_build.py validate` (which also runs render-as-html's `scripts/lint-artifact.mjs` on both pages; skipped with a warning when Node.js is absent)
 - Any unclear transcript markers are either absent or matched by sidecar `verification.uncertain_spans` entries. Coverage is by marker text, not by count.
 - `episode.notes.json` has **8 claims** and **8 takeaways** (8±1 acceptable; under 6 means the draft model regressed — re-run).
 - Every chapter in the chapter rail anchors to a distinct turn, OR the duplicate-anchor warnings are accepted as "long-answer artifacts" (one Eric-Ries-style monologue covers 3+ chapters).
@@ -201,8 +201,9 @@ python3 "$PE/add_illo.py" <episode-dir> --remove
   clipboard-manager stands disconnected outside).
 - **Pick a character that fits the episode.** Blot (illo's default ink-drop mascot) is the neutral
   pick for business/tech/general episodes; topic packs when they fit; **Cadence is the
-  fitness/health coach — only for wellness episodes.** Generation is the illo skill's job; this
-  script only attaches the result.
+  fitness/health coach — only for wellness episodes.** When given `--prompt` or `--prompt-file`,
+  `add_illo.py` invokes the sibling `illo` skill's engine to generate the art; with `--image`, it
+  converts and attaches an existing file.
 
 ### Publish the bundle (report-portal, optional)
 

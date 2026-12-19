@@ -118,9 +118,10 @@ def build_llms(root: Path) -> str:
         "Python standard library only.",
         "",
         "Agents running the skill should read `SKILL.md` first. Agents changing this repository should read "
-        "`AGENTS.md`. podcastify writes no HTML itself: `podcast_build.py` calls render-as-html's "
-        "`bin/render-podcast`, `bin/og-card.mjs` and `scripts/lint-artifact.mjs`. There is no Anthropic model backend. "
-        "Every link in this file returns plain text or JSON.",
+        "`AGENTS.md`. podcastify delegates all episode HTML to render-as-html (`podcast_build.py` calls "
+        "`bin/render-podcast`, `bin/og-card.mjs` and `scripts/lint-artifact.mjs`; only `build_index.py` writes "
+        "the small library `index.html`). There is no Anthropic model backend. Every raw link in this file "
+        "returns plain text or JSON.",
         "",
         "## Core Entry Points",
         "",
