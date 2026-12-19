@@ -300,7 +300,8 @@ def run_once() -> dict[str, Any]:
         t0 = time.perf_counter()
         package = podcast_build.build_package(episode_dir)
         t1 = time.perf_counter()
-        podcast_build.render_artifacts(episode_dir, package)
+        # Benchmark the deterministic Python/HTML render path, not headless Chrome cold-start.
+        podcast_build.render_artifacts(episode_dir, package, skip_card=True)
         t2 = time.perf_counter()
         # Keep --json machine-readable even when the validators print a summary.
         with contextlib.redirect_stdout(io.StringIO()):

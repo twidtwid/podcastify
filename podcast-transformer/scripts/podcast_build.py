@@ -513,7 +513,9 @@ def _render_card(rah: Path, briefing: Path) -> None:
         print(f"WARN: OG card skipped ({reason[0] if reason else result.returncode})", file=sys.stderr)
 
 
-def render_artifacts(episode_dir: Path, package: dict[str, Any], only: str = "all") -> None:
+def render_artifacts(
+    episode_dir: Path, package: dict[str, Any], only: str = "all", *, skip_card: bool = False
+) -> None:
     """Accept legacy --only values, but always render a matching pair."""
     if only != "all":
         print(
@@ -539,7 +541,8 @@ def render_artifacts(episode_dir: Path, package: dict[str, Any], only: str = "al
             env={**os.environ, "RENDER_AS_HTML_REPO": str(rah)},
             check=True, timeout=300, stdout=subprocess.DEVNULL,
         )
-    _render_card(rah, final_dir / BRIEFING)
+    if not skip_card:
+        _render_card(rah, final_dir / BRIEFING)
 
 
 # Patterns that indicate AI-slop regression in the rendered HTML.
