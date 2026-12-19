@@ -1,30 +1,11 @@
 #!/usr/bin/env python3
-"""Resolve canonical Wikipedia URLs for terminology entries that don't have a
-URL after show-notes link matching.
+"""Resolve terminology URLs still missing after show-note matching.
 
-`merge_terminology_urls.py` attaches URLs harvested from `_source_input.txt`'s
-bullet-list (when the publisher's show notes ship per-entity links — Lenny
-sometimes does, most providers don't). After that step, the renderer's entity
-inspector still shows zero outlinks for typical url_ingest bundles because
-their show notes are mostly platform links (Apple/Spotify/YouTube), not
-entity links.
-
-This script fills the gap by querying Wikipedia's REST summary API for each
-terminology entry where:
-
-  * `category` is one of: person, company, book, organization, podcast
-  * `url` is empty / missing
-
-It accepts a result only when:
-
-  * HTTP 200,
-  * `type` is "standard" (not "disambiguation"),
-  * the returned title roughly matches the entry's `term` (case-insensitive,
-    after stripping accents/punctuation).
-
-Network calls are bounded — each entry gets one ~2-second request. Failures
-(timeout, 404, disambiguation, name mismatch) just leave `url` empty so the
-renderer falls back to plain text.
+Exa ranks profile, publisher and encyclopedia results when configured.
+Single-word products require supporting context. For people, Wikipedia's
+summary API can supply a fallback or verify an encyclopedia hit. Reject
+disambiguations and historical namesakes of speakers and modern figures.
+An unresolved lookup leaves the previous link and notes intact.
 
 Usage:
 
@@ -80,7 +61,29 @@ def _looks_like_match(query: str, title: str) -> bool:
     return q == t
 
 
-def lookup_wikipedia(term: str) -> str:
+_HISTORICAL = re.compile(
+    r"\bdied\s+(?:in\s+)?\d{4}\b|\b\d{4}\s*[–—-]\s*\d{4}\b|"
+    r"\bwas an?\b[^.]*\bwho died\b|\bhas no current role\b", re.I,
+)
+_MODERN_ROLE = re.compile(
+    r"\b(?:currently|today|works|leads|runs|heads|serves|researcher|engineer|scientist|"
+    r"ceo|cto|cfo|vp|founder|director|manager|executive|lead|head|president|host|guest|professor)\b", re.I,
+)
+_UNHELPFUL = re.compile(
+    r"\b(?:doesn['’]t|does not|did not)\s+(?:specify|mention|provide|state|say|include)|"
+    r"\b(?:no current role|died in|not specified|insufficient information)\b", re.I,
+)
+
+
+def _reject_identity(url: str, data: dict, *, living: bool) -> bool:
+    description = " ".join(data.get(k) or "" for k in ("title", "summary", "extract", "description"))
+    target = urllib.parse.unquote(url).replace("_", " ")
+    if re.search(r"\(disambiguation\)|\bmay refer to\b", target + " " + description, re.I):
+        return True
+    return living and bool(_HISTORICAL.search(description))
+
+
+def lookup_wikipedia(term: str, *, living: bool = False) -> str:
     """Return the canonical Wikipedia page URL for `term`, or "" if no match."""
     quoted = urllib.parse.quote(term.replace(" ", "_"), safe="")
     req = urllib.request.Request(
@@ -90,7 +93,7 @@ def lookup_wikipedia(term: str) -> str:
     try:
         with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError):
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, ValueError):
         return ""
     if data.get("type") != "standard":
         return ""
@@ -99,7 +102,8 @@ def lookup_wikipedia(term: str) -> str:
         return ""
     content_urls = data.get("content_urls") or {}
     desktop = content_urls.get("desktop") or {}
-    return desktop.get("page", "") or ""
+    url = desktop.get("page", "") or ""
+    return "" if _reject_identity(url, data, living=living) else url
 
 
 EXA_SEARCH = "https://api.exa.ai/search"
@@ -146,7 +150,26 @@ def _path_parts(url: str) -> list[str]:
     return [p for p in urllib.parse.urlparse(url).path.split("/") if p]
 
 
-def score_result(term: str, category: str, result: dict) -> int:
+_CONTEXT_NOISE = frozenset("""
+    the and for with from that this its have has was are how what why about which their
+    our into new first one part more used use using also product tool platform model
+    models podcast episode show official company version release www com org https
+""".split())
+
+
+def _product_context_matches(term: str, context: str, result: dict) -> bool:
+    # A matching name alone says little for a single-word model or product.
+    # Exclude the name itself, generic labels and URL boilerplate from evidence.
+    words = set(_tokens(context)) - set(_tokens(term)) - _CONTEXT_NOISE
+    text = " ".join(result.get(k) or "" for k in ("title", "url", "summary", "extract"))
+    text = urllib.parse.unquote(text).replace("_", " ")
+    for topic in ("programming language", "chemical element", "atomic number"):
+        if topic in text.casefold() and topic not in context.casefold():
+            return False
+    return any(len(word) >= 3 or word in {"ai", "ml"} for word in words.intersection(_tokens(text)))
+
+
+def score_result(term: str, category: str, result: dict, context: str = "", *, living: bool = False) -> int:
     """Rank one Exa hit as an entity link for `term`. 0 means reject.
 
     Encyclopedia and profile pages beat official pages; official pages beat
@@ -156,12 +179,17 @@ def score_result(term: str, category: str, result: dict) -> int:
     title = result.get("title") or ""
     if not url.startswith(("http://", "https://")):
         return 0
+    if _reject_identity(url, result, living=living):
+        return 0
+    if category == "product" and len(_tokens(term)) == 1 and not _product_context_matches(term, context, result):
+        return 0
     host = _host(url)
     parts = _path_parts(url)
-    slug_text = " ".join(parts)
-    if host.endswith("wikipedia.org"):
+    if host == "wikipedia.org" or host.endswith(".wikipedia.org"):
         page = urllib.parse.unquote(parts[-1]).replace("_", " ") if parts else ""
-        return 100 if _name_match(term, _PAREN_SUFFIX_RE.sub("", page)) else 0
+        if not _name_match(term, _PAREN_SUFFIX_RE.sub("", page)):
+            return 0
+        return 55 if living else 100  # a matching profile outranks a bare namesake
     if category == "person":
         if host in PROFILE_HOSTS and len(parts) == 1 and _name_match(term, title):
             return 90
@@ -202,7 +230,8 @@ def _exa_post(api_key: str, body: dict) -> list[dict]:
     return []
 
 
-def lookup_exa(term: str, category: str, context: str, api_key: str) -> dict:
+def lookup_exa(term: str, category: str, context: str, api_key: str, *,
+               notes: str = "", living: bool = False) -> dict:
     """Return {"url", "x_url", "summary"} for one entity; empty strings on miss."""
     kind = {"person": "person", "product": "product", "book": "book", "podcast": "podcast"}.get(category, "company or organization")
     body = {
@@ -214,8 +243,8 @@ def lookup_exa(term: str, category: str, context: str, api_key: str) -> dict:
         body["contents"] = {"summary": {"query": f"In one sentence: who is {term}, and what is their current role?"}}
     results = _exa_post(api_key, body)
     best, best_score, summary = "", 0, ""
-    for rank, r in enumerate(results):
-        sc = score_result(term, category, r)
+    for r in results:
+        sc = score_result(term, category, r, context + " " + notes, living=living)
         if sc > best_score:
             best, best_score = r.get("url", ""), sc
             summary = (r.get("summary") or "").strip()
@@ -343,6 +372,23 @@ def main(argv: list[str] | None = None) -> int:
 
     sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
     terminology = sidecar.get("verification", {}).get("terminology", []) or []
+    ep = sidecar.get("episode") or {}
+    speakers = {_normalize(name) for name in (ep.get("hosts") or []) + (ep.get("guests") or [])}
+
+    def living_person(entry: dict) -> bool:
+        name = entry.get("term") or entry.get("name") or ""
+        notes = entry.get("notes") or ""
+        return entry.get("category") == "person" and (
+            _normalize(name) in speakers or bool(_MODERN_ROLE.search(notes) and not _HISTORICAL.search(notes))
+        )
+
+    def fallback(entry: dict, term: str) -> str:
+        if living_person(entry):
+            if entry.get("url") and "wikipedia.org/wiki/" not in entry["url"]:
+                return ""  # a refresh miss must not replace a known profile
+            return lookup_wikipedia(term, living=True)
+        return lookup_wikipedia(term)
+
     api_key = (os.environ.get("EXA_API_KEY") or "").strip()
     categories = EXA_RESOLVABLE if api_key else RESOLVABLE_CATEGORIES
 
@@ -358,23 +404,24 @@ def main(argv: list[str] | None = None) -> int:
     if not candidates:
         pass
     elif api_key:
-        ep = sidecar.get("episode", {}) or {}
         context = f'{ep.get("title", "")}, {ep.get("podcast_title", "")}'
-        speakers = set(ep.get("hosts") or []) | set(ep.get("guests") or [])
         from concurrent.futures import ThreadPoolExecutor
         def work(entry: dict) -> tuple[dict, dict]:
             term = (entry.get("term") or entry.get("name") or "").strip()
             if not term:
                 return entry, {}
-            hit = lookup_exa(term, entry.get("category", ""), context, api_key)
-            # People: an exact-title Wikipedia page beats a profile page.
-            # (Exact-title is only trusted for people: for companies it maps
-            # "Apple" to the fruit.)
-            if entry.get("category") == "person" and "wikipedia.org" not in hit.get("url", ""):
-                wiki = lookup_wikipedia(term)
-                if wiki:
-                    hit["url"] = wiki
+            living = living_person(entry)
+            hit = lookup_exa(term, entry.get("category", ""), context, api_key,
+                             notes=entry.get("notes") or "", living=living)
             if entry.get("category") == "person":
+                if not (hit.get("url") or hit.get("x_url")):
+                    hit["url"] = fallback(entry, term)
+                    hit["source"] = "wikipedia"
+                elif living and "wikipedia.org/wiki/" in hit.get("url", ""):
+                    # Exa may omit a biography. Verify the encyclopedia extract
+                    # before trusting a name-only result for a living speaker.
+                    if fallback(entry, term) != hit["url"]:
+                        return entry, {}
                 hit["x_url"] = x_profile_from_wikipedia(hit.get("url", "")) or hit.get("x_url", "")
             return entry, hit
         with ThreadPoolExecutor(max_workers=EXA_WORKERS) as pool:
@@ -383,16 +430,16 @@ def main(argv: list[str] | None = None) -> int:
                     continue  # a miss keeps whatever link the entry had
                 url = hit.get("url") or hit.get("x_url")
                 entry["url"] = url
-                entry["url_source"] = "exa"
+                entry["url_source"] = hit.get("source", "exa")
                 if hit.get("x_url") and hit["x_url"] != url:
                     entry["x_url"] = hit["x_url"]
-                if hit.get("summary"):
+                if hit.get("summary") and not (_UNHELPFUL.search(hit["summary"]) or _HISTORICAL.search(hit["summary"])):
                     entry["notes"] = _first_sentence(hit["summary"])
                     entry["notes_source"] = "exa"
                 # Correct a transcript misspelling from the encyclopedia title
                 # (Alexander Wang -> Alexandr Wang), but never rename a speaker:
                 # the host/guest cards look terms up by their exact name.
-                if "wikipedia.org/wiki/" in url and entry.get("term") not in speakers:
+                if "wikipedia.org/wiki/" in url and _normalize(entry.get("term") or "") not in speakers:
                     page = urllib.parse.unquote(url.rsplit("/", 1)[-1]).replace("_", " ")
                     page = _PAREN_SUFFIX_RE.sub("", page).strip()
                     if entry.get("category") == "person" and page and page != entry.get("term"):
@@ -410,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             if idx > 0:
                 time.sleep(INTER_REQUEST_DELAY_SECONDS)
-            url = lookup_wikipedia(term)
+            url = fallback(entry, term)
             if not url:
                 continue
             entry["url"] = url

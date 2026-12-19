@@ -140,7 +140,7 @@ Every successful run must satisfy:
 - Any unclear transcript markers are either absent or matched by sidecar `verification.uncertain_spans` entries. Coverage is by marker text, not by count.
 - `episode.notes.json` has **8 claims** and **8 takeaways** (8±1 acceptable; under 6 means the draft model regressed — re-run).
 - Every chapter in the chapter rail anchors to a distinct turn, OR the duplicate-anchor warnings are accepted as "long-answer artifacts" (one Eric-Ries-style monologue covers 3+ chapters).
-- Every entity in the inspector has a real category (`person | company | organization | book | concept | quote`). Anything stuck in `concept` with empty notes is a categorization failure — run `enrich_terminology.py` explicitly.
+- Every entity in the inspector has a real category (`person | company | organization | product | book | concept | quote`). Anything stuck in `concept` with empty notes is a categorization failure — run `enrich_terminology.py` explicitly.
 - Spot-check: open the briefing in a browser and look for slop. The validator catches the known patterns but a human read still wins.
 
 ## Pipeline
